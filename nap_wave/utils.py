@@ -91,6 +91,20 @@ def save_pickle(path, obj):
         pickle.dump(obj, f)
 
 
+def load_pickle(path):
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
+
+def find_latest_checkpoint(ckpt_dir):
+    """Path of the checkpoint_<iteration>.pkl with the largest iteration in ckpt_dir (None if there is none)."""
+    import glob, os
+    files = glob.glob(os.path.join(ckpt_dir, "checkpoint_*.pkl"))
+    if not files:
+        return None
+    return max(files, key=lambda f: int(os.path.basename(f)[len("checkpoint_"):-len(".pkl")]))
+
+
 def flatten_param_count(params):
     leaves = jax.tree_util.tree_leaves(params)
     return int(sum(x.size for x in leaves))
@@ -100,20 +114,96 @@ def flatten_param_count(params):
 # Naming
 # ============================================================
 
+def hidden_size(arch_cfg):
+    """Hidden size of the basis network, as in NAP-WAVE-Operator: None (the hidden neurons are the amplitudes,
+    width // 2 basis functions per layer) unless arch.hidden_max < width, in which case the hidden layers have
+    hidden_max neurons and a head per layer produces the width // 2 complex amplitudes."""
+    h_max = arch_cfg.get("hidden_max", None)
+    width = int(arch_cfg.get("width", 128))
+    width += width % 2
+    if h_max in (None, "") or int(h_max) >= width:
+        return None
+    return int(h_max)
+
+
+def _is_set(problem_cfg, key):
+    return problem_cfg.get(key, None) not in (None, "")
+
+
+def ppw_xz(problem_cfg):
+    """(ppw_x, ppw_z) of a 2D problem: problem.ppw in both directions (as in NAP-WAVE-Operator; square cells
+    up to rounding), or problem.ppw_x / ppw_z; None when the grid is given by gi_nx / gi_nz."""
+    if _is_set(problem_cfg, "ppw"):
+        return float(problem_cfg["ppw"]), float(problem_cfg["ppw"])
+    if _is_set(problem_cfg, "ppw_x") and _is_set(problem_cfg, "ppw_z"):
+        return float(problem_cfg["ppw_x"]), float(problem_cfg["ppw_z"])
+    return None
+
+
+def uses_ppw(problem_cfg):
+    """True when the 2D GI grid is set by points per wavelength (problem.ppw, or ppw_x / ppw_z)."""
+    return ppw_xz(problem_cfg) is not None
+
+
+def resolve_gi_grid(problem_cfg):
+    """(gi_nx, gi_nz) of a 2D problem: from the points per background wavelength v0 / frequency
+    (problem.ppw, or ppw_x / ppw_z) when set, else problem.gi_nx / gi_nz."""
+    if uses_ppw(problem_cfg):
+        from .geometry import gi_resolution_for_ppw_xz
+        px, pz = ppw_xz(problem_cfg)
+        return gi_resolution_for_ppw_xz(
+            [float(v) for v in problem_cfg["domain"]], float(problem_cfg["v0"]),
+            float(problem_cfg["frequency"]), px, pz,
+            tuple(int(x) for x in problem_cfg.get("gi_damp", (10, 10))),
+        )
+    return int(problem_cfg["gi_nx"]), int(problem_cfg["gi_nz"])
+
+
+def arch_depth(config):
+    """Final network depth: the number of entries of training.stage_iterations (one layer per adaptive stage),
+    else arch.depth."""
+    stages = config.get("training", {}).get("stage_iterations", None)
+    if isinstance(stages, (list, tuple)) and len(stages) > 0:
+        return len(stages)
+    return int(config["arch"].get("depth", 5))
+
+
 def make_run_name(config):
     """
-    Run-name/checkpoint-filename tag: "<problem>_width<W>_depth<D>_<stages>".
+    Results sub-folder name (Results/<run_name>/, as in NAP-WAVE-Operator):
+    "f<frequency>_ppw<ppw_x>x<ppw_z>_nb<N>_depth<D>_<stages>" (grid set by points per
+    wavelength), else "f<frequency>_gi<nx>x<nz>_..." (3D: gi<nx>x<ny>x<nz>), plus one
+    suffix per non-default option, so runs with different options never overwrite each
+    other: "_precond" (spectral filter), "_soap" (trunk optimizer).
     """
-    problem_name = config["problem"].get("name", "problem")
+    problem_cfg = config["problem"]
+    frequency = float(problem_cfg.get("frequency", 10.0))
+    if _is_set(problem_cfg, "ppw"):
+        grid_tag = f"ppw{float(problem_cfg['ppw']):g}"
+    elif uses_ppw(problem_cfg):
+        grid_tag = f"ppw{float(problem_cfg['ppw_x']):g}x{float(problem_cfg['ppw_z']):g}"
+    else:
+        grid = [problem_cfg.get("gi_nx"), problem_cfg.get("gi_ny"), problem_cfg.get("gi_nz")]
+        grid_tag = "gi" + "x".join(str(int(n)) for n in grid if n not in (None, ""))
 
-    width = config["arch"].get("width", 128)
-    depth = config["arch"].get("depth", 5)
+    depth = arch_depth(config)
+    n_basis = depth * (int(config["arch"]["width"]) // 2)
 
     training_cfg = config.get("training", {})
     stage_iterations = list(training_cfg.get("stage_iterations", []))
     stages_tag = "-".join(str(int(n)) for n in stage_iterations)
 
-    return f"{problem_name}_width{width}_depth{depth}_{stages_tag}"
+    tag = f"f{frequency:g}_{grid_tag}_nb{n_basis}_depth{depth}_{stages_tag}"
+
+    if hidden_size(config["arch"]) is not None:
+        tag += f"_hmax{hidden_size(config['arch'])}"
+    if bool(training_cfg.get("use_precond", False)):
+        tag += "_precond"
+    if str(config.get("optimizer", {}).get("trunk_optimizer", "adam")).lower() == "soap":
+        tag += "_soap"
+    tag += f"_seed{int(problem_cfg.get('seed', 1999))}"                 # last: the random seed of the run
+
+    return tag
 
 
 # ============================================================
@@ -132,7 +222,7 @@ def is_oom_error(exc):
 # ============================================================
 # Console-output formatting -- small, dependency-free helpers for a
 # clean, aligned log (banners + key/value blocks + a fixed-column
-# per-epoch line), in the style of common deep-learning frameworks.
+# per-iteration line), in the style of common deep-learning frameworks.
 # ============================================================
 
 RULE_WIDTH = 64
@@ -149,6 +239,33 @@ def section(title, width=RULE_WIDTH):
     left = pad // 2
     right = pad - left
     return f"{'─' * left}{label}{'─' * right}"
+
+
+class TableLogger:
+    """Timestamped table per logged iteration, as in NAP-WAVE-Operator (same layout as tabulate's
+    "simple" format, without the dependency)."""
+
+    def __init__(self, name="main"):
+        import logging
+        self.logger = logging.getLogger(name)
+        self.logger.handlers.clear()
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter(
+            "[%(asctime)s - %(name)s - %(levelname)s] %(message)s", datefmt="%H:%M:%S"))
+        handler.setLevel(logging.INFO)
+        self.logger.addHandler(handler)
+        self.logger.setLevel(logging.INFO)
+        self.logger.propagate = False
+
+    def log_table(self, left_header, right_header, rows):
+        table = [[str(left_header), str(right_header)]] + [[str(a), str(b)] for a, b in rows]
+        w0 = max(len(r[0]) for r in table)
+        w1 = max(len(r[1]) for r in table)
+        lines = [f"{table[0][0]:<{w0}}  {table[0][1]:<{w1}}", f"{'-' * w0}  {'-' * w1}"]
+        lines += [f"{a:<{w0}}  {b:<{w1}}".rstrip() for a, b in table[1:]]
+        lines.insert(0, "-" * (len(lines[0]) + 2))
+        for line in lines:
+            self.logger.info(line)
 
 
 def kv_block(rows, key_width=16, indent="  "):
@@ -440,8 +557,23 @@ def validate_config(config):
         check_int(problem_cfg, "problem", "w_damp", nonneg=True)
         check_sequence_of_numbers(problem_cfg, "problem", "gi_damp", length=3, nonneg=True)
     else:
-        check_int(problem_cfg, "problem", "gi_nx", required=True, positive=True)
-        check_int(problem_cfg, "problem", "gi_nz", required=True, positive=True)
+        # GI grid: points per wavelength (ppw, or ppw_x and ppw_z), or the node counts (gi_nx, gi_nz).
+        ppw = check_number(problem_cfg, "problem", "ppw", positive=True, allow_none=True)
+        ppw_x = check_number(problem_cfg, "problem", "ppw_x", positive=True, allow_none=True)
+        ppw_z = check_number(problem_cfg, "problem", "ppw_z", positive=True, allow_none=True)
+        if ppw is not None and (ppw_x is not None or ppw_z is not None):
+            err("problem.ppw", "sets both directions; remove ppw_x / ppw_z, or remove ppw.")
+        if ppw is not None:
+            ppw_x = ppw_z = ppw
+        if (ppw_x is None) != (ppw_z is None):
+            err("problem.ppw_x/ppw_z", "set both (points per wavelength in x and in z), or neither.")
+        elif ppw_x is not None:
+            for key in ("gi_nx", "gi_nz"):
+                if problem_cfg.get(key, None) not in (None, ""):
+                    err(f"problem.{key}", "is set by the points per wavelength; remove it, or remove ppw.")
+        else:
+            check_int(problem_cfg, "problem", "gi_nx", required=True, positive=True)
+            check_int(problem_cfg, "problem", "gi_nz", required=True, positive=True)
         check_sequence_of_numbers(problem_cfg, "problem", "gi_damp", length=2, nonneg=True)
 
     k_low = check_number(problem_cfg, "problem", "k_low_quantile", nonneg=True, max_value=1.0)
@@ -458,8 +590,25 @@ def validate_config(config):
     # ------------------------------------------------------------
     arch_cfg = require_section("arch")
 
-    check_int(arch_cfg, "arch", "width", default=128, positive=True)
+    # The depth is the number of adaptive stages, one layer per entry of training.stage_iterations; it is written
+    # into arch.depth for the rest of the code. An explicit arch.depth must agree with it.
+    stages = config.get("training", {}).get("stage_iterations", None)
+    if isinstance(stages, (list, tuple)) and len(stages) > 0:
+        given = arch_cfg.get("depth", None)
+        if given not in (None, "") and _is_int(given) and int(given) != len(stages):
+            err("arch.depth", f"is set by training.stage_iterations ({len(stages)} stages, one layer each); "
+                              f"remove arch.depth (got {given}).")
+        else:
+            arch_cfg["depth"] = len(stages)
+
+    # arch.num_basis_functions N is the basis size; arch.width (2 x N / depth real amplitude neurons per layer) is
+    # computed from it below. A checkpoint's config carries the computed width, which must match.
+    width = check_int(arch_cfg, "arch", "width", positive=True)
     depth = check_int(arch_cfg, "arch", "depth", default=5, positive=True)
+    n_basis = check_int(arch_cfg, "arch", "num_basis_functions", required="width" not in arch_cfg, positive=True)
+    check_int(arch_cfg, "arch", "hidden_max", positive=True, allow_none=True)
+    if "hidden" in arch_cfg:
+        err("arch.hidden", "is not an option -- use arch.hidden_max (cap on the hidden width).")
 
     check_number(arch_cfg, "arch", "k_min_clip", positive=True)
 
@@ -492,13 +641,30 @@ def validate_config(config):
     check_int(training_cfg, "training", "batch_size", positive=True)
     check_int(training_cfg, "training", "print_every", nonneg=True)
     check_int(training_cfg, "training", "save_every", nonneg=True)
-    check_sequence_of_numbers(training_cfg, "training", "save_at_epochs", nonneg=True)
+    check_sequence_of_numbers(training_cfg, "training", "save_at_iterations", nonneg=True)
+    check_sequence_of_numbers(training_cfg, "training", "save_at_epochs", nonneg=True)     # older name, still accepted
     check_bool(training_cfg, "training", "time_iterations")
     check_number(
         training_cfg, "training", "max_train_minutes",
         positive=True, allow_none=True, allow_empty_str=True,
     )
     check_int(training_cfg, "training", "keep_chpts", nonneg=True, allow_none=True)
+
+    quad = training_cfg.get("quadrature", None)          # removed option: the truncated kernel is the only quadrature
+    if quad not in (None, "") and str(quad).lower() not in ("truncated_kernel", "spectral"):
+        err("training.quadrature", f"was removed: the truncated-kernel quadrature is always used (got {quad!r}); "
+                                   "delete the line.")
+    qtype = training_cfg.get("quadrature_type", None)    # removed option: the fixed GI grid is the only grid
+    if qtype not in (None, "") and str(qtype).lower() != "fixed":
+        err("training.quadrature_type", f"was removed with the shifted integration grid: the Green integral is "
+                                        f"always sampled on the fixed GI grid (got {qtype!r}); delete the line.")
+    for _removed in ("n_shifts", "shifts_per_iteration"):
+        if training_cfg.get(_removed, None) not in (None, ""):
+            err(f"training.{_removed}", "was removed with the shifted integration grid; delete the line.")
+    check_bool(training_cfg, "training", "use_precond")
+    precond_B = training_cfg.get("precond_B", None)
+    if not (_is_str(precond_B) and precond_B.lower() == "auto"):
+        check_number(training_cfg, "training", "precond_B", positive=True)
 
     # ------------------------------------------------------------
     # optimizer
@@ -517,14 +683,8 @@ def validate_config(config):
             "Remove this key; use decay_steps/decay_rate to control it.",
         )
 
-    # Only Adam is implemented; only reject an explicit different choice.
-    trunk_optimizer = optimizer_cfg.get("trunk_optimizer", "adam")
-    if _is_str(trunk_optimizer) and trunk_optimizer.lower() != "adam":
-        err(
-            "optimizer.trunk_optimizer",
-            f"is not a config option -- the trunk optimizer is always Adam, "
-            f"got {trunk_optimizer!r}. Remove this key.",
-        )
+    check_choice(optimizer_cfg, "optimizer", "trunk_optimizer", choices=["adam", "soap"])
+    check_int(optimizer_cfg, "optimizer", "soap_precond_every", positive=True)
 
     # ------------------------------------------------------------
     # least_squares
@@ -542,9 +702,18 @@ def validate_config(config):
         err(
             "run_name",
             "is not a config option -- it's auto-built from problem.name, "
-            "arch.width, arch.depth, and training.stage_iterations. Remove "
-            "this key.",
+            "arch.num_basis_functions, training.stage_iterations (the depth) and the "
+            "options. Remove this key.",
         )
+
+    # arch.width from arch.num_basis_functions N and the depth: width / 2 = N / depth complex basis functions per
+    # layer. N not a multiple of depth is rounded up to the next multiple (e.g. N = 100, depth = 3 -> 102).
+    if n_basis is not None and depth is not None:
+        width_n = 2 * (-(-n_basis // depth))
+        if width is not None and width != width_n:
+            err("arch.width", f"is computed from arch.num_basis_functions and the depth ({width_n}); remove arch.width.")
+        else:
+            arch_cfg["width"] = width_n
 
     if errors:
         bullet_list = "\n".join(f"  - {e}" for e in errors)

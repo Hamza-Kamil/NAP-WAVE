@@ -1,11 +1,12 @@
 """
-Builds the Lippmann-Schwinger problem: loads/derives delta_m, nondimensionalizes
-coordinates, and precomputes G0's FFT and the fixed RHS f = G[u0].
+Builds the Lippmann-Schwinger problem: derives delta_m from the stored velocity
+model, generates the FD reference field at the configured frequency (2D),
+nondimensionalizes coordinates, and precomputes G0's FFT and the fixed RHS f = G[u0].
 """
 
 from dataclasses import dataclass
 from pathlib import Path
-import inspect, numpy as np
+import inspect, time, numpy as np
 
 import jax.numpy as jnp
 
@@ -16,11 +17,13 @@ from .lippmann_schwinger import (
     green_apply,
     green_apply_complex,
     build_green_kernel_fft,
-    compute_G0_regularized,
-    green_3d_background_fn,
+    truncated_kernel_ft_3d,
     to_complex_grid,
+    green_apply_batch,
 )
-from .utils import get_dtypes, configure_precision, validate_config
+from .geometry import (gi_geometry, velocity_on_grid, contrast_from_velocity, contrast_function)
+from .reference import reference_field
+from .utils import get_dtypes, configure_precision, validate_config, resolve_gi_grid
 
 
 # ============================================================
@@ -158,6 +161,17 @@ class ProblemState:
     # Only for 3D quadrature weights.
     cell_volume: float | None = None
 
+    # GI-grid spacing per axis (same order as grid_shape) and background
+    # wavenumber in the grid's units: used by the spectral filter.
+    grid_spacing: tuple | None = None
+    k0: float | None = None
+
+    # 2D: frequency, physical source, velocity-model file and GI geometry (used by the FD reference).
+    frequency: float | None = None
+    source_phys: np.ndarray | None = None
+    data_path: str | None = None
+    geometry: object | None = None
+
     def lisch_operator_complex(self, Us_c, w_damp=None):
         grid_shape = self.grid_shape or (self.nz_gi, self.nx_gi)
         if w_damp is None:
@@ -172,9 +186,15 @@ class ProblemState:
         )
 
 
+def resolve_data_path(problem_cfg):
+    """<base_path>/data.npy: the velocity model of a 2D example, a dict with x [nx0], z [nz0] (physical node
+    positions) and v [nz0, nx0]. The reference field is computed from it at run time, never stored."""
+    return Path(_ensure_base_path(problem_cfg)) / "data.npy"
+
+
 def resolve_reference_data_path(problem_cfg):
     """
-    The path of the validation data if it exists.
+    The path of the stored validation data of a 3D example (2D examples store only data.npy).
     """
     data_dir = Path(_ensure_base_path(problem_cfg)) / "data"
     velocity_model = problem_cfg.get("velocity_model", problem_cfg.get("name", "Marmousi"))
@@ -198,148 +218,12 @@ def _data_not_found_message(data_path):
             f"Data not found: {data_path}\n"
             f"The folder {data_dir} does not exist."
         )
-    found = sorted(p.name for p in data_dir.glob("*.npz"))
+    found = sorted(p.name for p in data_dir.glob("*" + data_path.suffix))
     if not found:
-        listing = "(no .npz files in that folder)"
+        listing = f"(no {data_path.suffix} files in that folder)"
     else:
         listing = "found instead: " + ", ".join(found)
     return f"Data not found: {data_path}\n{listing}"
-
-
-def _gi_node_spacing(extent, nx, nz, w_damp):
-    """
-    Physical GI-grid cell size (dx_phys, dz_phys) and interior point counts.
-    """
-    z_damp, x_damp = int(w_damp[0]), int(w_damp[1])
-    nx_inner = nx - 2 * x_damp
-    nz_inner = nz - 2 * z_damp
-    if nx_inner <= 0 or nz_inner <= 0:
-        raise ValueError(
-            f"Invalid GI grid: nx={nx}, nz={nz}, w_damp={w_damp}."
-        )
-
-    x_min, x_max, z_min, z_max = [float(v) for v in extent]
-    dx_phys = (x_max - x_min) / nx_inner
-    dz_phys = (z_max - z_min) / nz_inner
-    return dx_phys, dz_phys, nx_inner, nz_inner
-
-
-def _gi_grid_coords(extent, nx, nz, w_damp):
-    """Physical node positions (x_phys, z_phys) for a GI grid of size
-    (nx, nz)."""
-    dx_phys, dz_phys, _, _ = _gi_node_spacing(extent, nx, nz, w_damp)
-    x_min, x_max, z_min, z_max = [float(v) for v in extent]
-    center_x = 0.5 * (x_min + x_max)
-    center_z = 0.5 * (z_min + z_max)
-    x_phys = center_x + (np.arange(nx) - (nx - 1) / 2.0) * dx_phys
-    z_phys = center_z + (np.arange(nz) - (nz - 1) / 2.0) * dz_phys
-    return x_phys, z_phys
-
-
-def _resample_contrast(contrast_native, extent, nx_native, nz_native, w_damp_native, nx_req, nz_req, w_damp_req):
-    """
-    Resample a precomputed contrast array from its native GI-grid resolution
-    onto a different requested resolution.
-    """
-    import scipy.interpolate
-
-    x_native, z_native = _gi_grid_coords(extent, nx_native, nz_native, w_damp_native)
-    X_native, Z_native = np.meshgrid(x_native, z_native, indexing="xy")
-    xz_native = np.column_stack([X_native.ravel(), Z_native.ravel()])
-    contrast_flat = np.asarray(contrast_native, dtype=np.float64).reshape(-1)
-
-    x_req, z_req = _gi_grid_coords(extent, nx_req, nz_req, w_damp_req)
-    X_req, Z_req = np.meshgrid(x_req, z_req, indexing="xy")
-    xz_req = np.column_stack([X_req.ravel(), Z_req.ravel()])
-
-    dm_flat = scipy.interpolate.griddata(
-        xz_native, contrast_flat, xz_req, method="linear",
-    )
-    missing = np.isnan(dm_flat)
-    if np.any(missing):
-        dm_flat[missing] = scipy.interpolate.griddata(
-            xz_native, contrast_flat, xz_req[missing], method="nearest",
-        )
-    return dm_flat.reshape(nz_req, nx_req)
-
-
-def _build_gi_grid_internal(
-    source_xz,
-    source_v,
-    extent,
-    v0,
-    omega,
-    nx,
-    nz,
-    w_damp,
-    np_real_dtype,
-):
-    """
-    Build the Green-integral (Lippmann-Schwinger) discretization in-memory.
-    """
-    import scipy.interpolate
-
-    z_damp, x_damp = int(w_damp[0]), int(w_damp[1])
-    dx_phys, dz_phys, nx_inner, nz_inner = _gi_node_spacing(extent, nx, nz, w_damp)
-
-    # Node placement: extent / n_inner, centered on the domain midpoint.
-    x_min, x_max, z_min, z_max = [float(v) for v in extent]
-
-    center_x = 0.5 * (x_min + x_max)
-    center_z = 0.5 * (z_min + z_max)
-
-    x_phys = center_x + (np.arange(nx) - (nx - 1) / 2.0) * dx_phys
-    z_phys = center_z + (np.arange(nz) - (nz - 1) / 2.0) * dz_phys
-
-    X, Z = np.meshgrid(x_phys, z_phys, indexing="xy")
-    xz_target = np.column_stack([X.ravel(), Z.ravel()])
-
-    v_flat = scipy.interpolate.griddata(
-        source_xz, source_v, xz_target, method="linear",
-    )
-    missing = np.isnan(v_flat)
-    if np.any(missing):
-        v_flat[missing] = scipy.interpolate.griddata(
-            source_xz, source_v, xz_target[missing], method="nearest",
-        )
-    v_2d = v_flat.reshape(nz, nx)
-
-    L = 2.0 * np.pi * float(v0) / float(omega)
-    v_nd = v_2d / L
-    v0_nd = float(v0) / L
-    dm_2d = 1.0 / v_nd ** 2 - 1.0 / v0_nd ** 2
-
-    # Absorbing-border taper: ramp dm to zero across w_damp with a separable Hann window.
-    def _hann_ramp(n_damp):
-        # profile(i) = 0.5*(1 - cos(pi*i/n_damp)), i = 0 (outer edge) .. n_damp-1
-        i = np.arange(n_damp)
-        return 0.5 * (1.0 - np.cos(np.pi * i / n_damp))
-
-    win_x = np.ones(nx)
-    if x_damp > 0:
-        ramp_x = _hann_ramp(x_damp)
-        win_x[:x_damp] = ramp_x
-        win_x[nx - x_damp:] = ramp_x[::-1]
-
-    win_z = np.ones(nz)
-    if z_damp > 0:
-        ramp_z = _hann_ramp(z_damp)
-        win_z[:z_damp] = ramp_z
-        win_z[nz - z_damp:] = ramp_z[::-1]
-
-    taper = np.outer(win_z, win_x)  # separable 2D window, shape (nz, nx)
-    dm_2d = dm_2d * taper
-
-    dm = dm_2d.reshape(-1)
-
-    return (
-        dm.astype(np_real_dtype),
-        float(dx_phys / L),
-        float(dz_phys / L),
-        int(nx),
-        int(nz),
-        (z_damp, x_damp),
-    )
 
 
 # ============================================================
@@ -347,9 +231,11 @@ def _build_gi_grid_internal(
 # ============================================================
 
 def build_gi_problem(config):
-    """Build the 2D Helmholtz scattering problem from a stored
-    data/data_<name>_validation[_<freq>Hz].npz (xz_ref/v_ref/U_ref, optionally
-    contrast/gi_damp)."""
+    """Build the 2D Helmholtz scattering problem from the velocity model <base_path>/data.npy (x, z, v).
+
+    The first step, at the configured frequency, generates the reference scattered field of the source with
+    the 9-point FD solver on the same tapered contrast (reference.py); it is used only for the relative L2
+    metric. The validation grid is the interior of the Green-integral grid."""
 
     validate_config(config)
 
@@ -374,104 +260,66 @@ def build_gi_problem(config):
 
     factor = float(problem_cfg.get("factor", 1.0))
 
-    # Domain extent [x_min, x_max, z_min, z_max]; presence/shape already
-    # checked by validate_config above.
+    # Domain extent [x_min, x_max, z_min, z_max], background velocity and
+    # source (sx, sz); presence/shape already checked by validate_config.
     extent = [float(v) for v in problem_cfg["domain"]]
-
-    # Background velocity (problem.v0); presence/sign already checked by
-    # validate_config above.
     v0 = float(problem_cfg["v0"])
-
-    # Source location (sx, sz); presence/length already checked by
-    # validate_config above.
-    s_xz = np.asarray(
-        [float(s) for s in problem_cfg["source"]],
-        dtype=np_real_dtype,
-    )
+    s_xz = np.asarray([float(s) for s in problem_cfg["source"]], dtype=np.float64)
 
     # ------------------------------------------------------------
-    # Reference field: always a stored validation .npz.
+    # Green-integral grid (from the points per wavelength, or gi_nx / gi_nz)
     # ------------------------------------------------------------
-    data_path = resolve_reference_data_path(problem_cfg)
-    used_frequency_match = f"_{frequency:g}Hz.npz" in data_path.name
+    nx_gi, nz_gi = resolve_gi_grid(problem_cfg)
+    w_damp = tuple(int(x) for x in problem_cfg.get("gi_damp", (10, 10)))
+    geom = gi_geometry(extent, nx_gi, nz_gi, w_damp, v0, omega)
 
+    L = geom.L
+    dx_gi, dz_gi = geom.dx_nd, geom.dz_nd
+    center = np.asarray(geom.center)
+    v0_nd = v0 / L
+
+    # ------------------------------------------------------------
+    # Velocity model -> tapered contrast on the GI grid
+    # ------------------------------------------------------------
+    data_path = resolve_data_path(problem_cfg)
     if not data_path.exists():
         raise FileNotFoundError(_data_not_found_message(data_path))
-
+    data = np.load(data_path, allow_pickle=True).item()
+    missing_keys = {"x", "z", "v"} - set(data)
+    if missing_keys:
+        raise KeyError(f"{data_path} is missing {sorted(missing_keys)} (expected x, z, v).")
     if verbosity >= 1:
-        tag = "frequency-matched" if used_frequency_match else "default"
-        print(f"  reference data ({tag}) : {data_path}")
-
-    data = np.load(data_path)
-
-    v_ref = data["v_ref"].astype(np_real_dtype)
-    xz_ref = data["xz_ref"].astype(np_real_dtype)
-
-    # U_ref (the reference/exact scattered wavefield) is only used for the
-    # rel_L2 validation metric.
-    if "U_ref" in data.files:
-        U_ref = data["U_ref"].astype(np_real_dtype)
-    else:
-        print(
-            f"  WARNING: reference wavefield 'U_ref' not found under "
-            f"{data_path.name} -- continuing without it (no rel_L2 metric "
-            "will be available; GI training doesn't require labeled data)."
-        )
-        U_ref = np.full((xz_ref.shape[0], 2), np.nan, dtype=np_real_dtype)
-
-    # Raw velocity samples kept for optional internal GI-grid generation.
-    gi_source_xz = np.asarray(data["xz_ref"], dtype=np.float64)
-    gi_source_v = np.asarray(data["v_ref"], dtype=np.float64).reshape(-1)
-
-    # Validation grid size is recovered from the (regular) xz_ref coordinates
-    nx_data = int(np.unique(xz_ref[:, 0]).size)
-    nz_data = int(np.unique(xz_ref[:, 1]).size)
-    if nx_data * nz_data != xz_ref.shape[0]:
-        raise ValueError(
-            f"Validation grid is not a regular {nx_data}x{nz_data} grid: "
-            f"nx_val*nz_val={nx_data * nz_data} != {xz_ref.shape[0]} points."
-        )
-
-    x_1d = xz_ref[:, 0].astype(np_real_dtype)
-    z_1d = xz_ref[:, 1].astype(np_real_dtype)
-    v_1d = v_ref.reshape(-1).astype(np_real_dtype)
-
-    u_real_1d = U_ref[:, 0].astype(np_real_dtype)
-    u_imag_1d = U_ref[:, 1].astype(np_real_dtype)
+        print(f"  data file            : {data_path}")
+    v_full = velocity_on_grid(data["x"], data["z"], data["v"], geom)
+    dm_gi_2d = contrast_from_velocity(v_full, v0, omega, w_damp)
+    dm_gi_np = dm_gi_2d.astype(np_real_dtype).reshape(-1)
 
     # ------------------------------------------------------------
-    # Nondimensionalization
+    # Reference field (FD, computed every run at this frequency and grid)
     # ------------------------------------------------------------
-    L = 2.0 * np.pi * v0 / omega
+    t_ref = time.perf_counter()
+    # The FD medium is the velocity model itself at the FD nodes (twice finer than the GI grid), not the GI-grid
+    # samples: the reference is independent of how the GI grid sees sharp contrasts.
+    dm_fn = contrast_function(geom, data["x"], data["z"], data["v"], v0, omega)
+    U_ref_c = factor * reference_field(geom, dm_gi_2d, s_xz, frequency, v0, verbosity=verbosity - 1, dm_fn=dm_fn)
+    if verbosity >= 1:
+        print(f"  Generating reference data at {frequency:g} Hz using a 9-point FD stencil "
+              f"({time.perf_counter() - t_ref:.0f}s)", flush=True)
 
-    x_nd = x_1d / L
-    z_nd = z_1d / L
+    # Validation grid: the interior (physical-domain) nodes of the GI grid.
+    sz_i, sx_i = geom.interior
+    nx_data, nz_data = geom.nx_inner, geom.nz_inner
+    xz_ref = geom.interior_coords_phys()
+    v_1d = v_full[sz_i, sx_i].reshape(-1).astype(np_real_dtype)
 
-    sx_nd = float(s_xz[0]) / L
-    sz_nd = float(s_xz[1]) / L
-
-    x_min, x_max, z_min, z_max = extent
-
-    shift_x = 0.5 * (x_min + x_max) / L
-    shift_z = 0.5 * (z_min + z_max) / L
-
-    x_nd = x_nd - shift_x
-    z_nd = z_nd - shift_z
-
-    sx_nd = sx_nd - shift_x
-    sz_nd = sz_nd - shift_z
-
-    coords_data_np = np.stack([x_nd, z_nd], axis=1).astype(np_real_dtype)
-
+    coords_data_np = ((xz_ref - center[None, :]) / L).astype(np_real_dtype)
     coords_data = jnp.asarray(coords_data_np, dtype=real_dtype)
     v_data = jnp.asarray(v_1d, dtype=real_dtype).reshape(-1, 1)
 
-    u_real = jnp.asarray(u_real_1d, dtype=real_dtype).reshape(-1, 1)
-    u_imag = jnp.asarray(u_imag_1d, dtype=real_dtype).reshape(-1, 1)
+    u_real = jnp.asarray(U_ref_c.real, dtype=real_dtype).reshape(-1, 1)
+    u_imag = jnp.asarray(U_ref_c.imag, dtype=real_dtype).reshape(-1, 1)
 
-    source_nd = jnp.asarray([sx_nd, sz_nd], dtype=real_dtype)
-
-    v0_nd = v0 / L
+    source_nd = jnp.asarray((s_xz - center) / L, dtype=real_dtype)
 
     U0_data = compute_u0(
         coords=coords_data,
@@ -482,92 +330,10 @@ def build_gi_problem(config):
         real_dtype=real_dtype,
     )
 
-    # delta_m: stored contrast if it matches resolution, else resampled,
-    # else built on the fly.
-    nx_req = int(problem_cfg["gi_nx"])
-    nz_req = int(problem_cfg["gi_nz"])
-    w_damp_req = tuple(int(x) for x in problem_cfg.get("gi_damp", (10, 10)))
-
-    if "contrast" in data.files and "gi_damp" in data.files:
-        contrast_native = data["contrast"]
-        nz_native, nx_native = contrast_native.shape
-        w_damp_native = tuple(int(x) for x in data["gi_damp"])
-
-        if (nx_native, nz_native, w_damp_native) == (nx_req, nz_req, w_damp_req):
-            dm_gi_2d = contrast_native.astype(np.float64)
-            if verbosity >= 1:
-                print(
-                    f"GI grid: using stored contrast verbatim "
-                    f"({nx_req}x{nz_req}, w_damp={w_damp_req})"
-                )
-        else:
-            dm_gi_2d = _resample_contrast(
-                contrast_native, extent,
-                nx_native, nz_native, w_damp_native,
-                nx_req, nz_req, w_damp_req,
-            )
-            if verbosity >= 1:
-                print(
-                    f"GI grid: resampled stored contrast from "
-                    f"{nx_native}x{nz_native} (w_damp={w_damp_native}) to "
-                    f"{nx_req}x{nz_req} (w_damp={w_damp_req})"
-                )
-
-        dm_gi_np = dm_gi_2d.astype(np_real_dtype).reshape(-1)
-        dx_phys, dz_phys, _, _ = _gi_node_spacing(extent, nx_req, nz_req, w_damp_req)
-        L = 2.0 * np.pi * float(v0) / float(omega)
-        dx_gi, dz_gi = float(dx_phys / L), float(dz_phys / L)
-        nx_gi, nz_gi, w_damp = nx_req, nz_req, w_damp_req
-    else:
-        if verbosity >= 1:
-            print(
-                f"GI grid: no stored contrast in {data_path} -- "
-                "building delta_m on the fly."
-            )
-
-        (
-            dm_gi_np,
-            dx_gi,
-            dz_gi,
-            nx_gi,
-            nz_gi,
-            w_damp,
-        ) = _build_gi_grid_internal(
-            source_xz=gi_source_xz,
-            source_v=gi_source_v,
-            extent=extent,
-            v0=v0,
-            omega=omega,
-            nx=nx_req,
-            nz=nz_req,
-            w_damp=w_damp_req,
-            np_real_dtype=np_real_dtype,
-        )
-
     # ------------------------------------------------------------
     # Centered GI coordinates
     # ------------------------------------------------------------
-    x_gi = (
-        np.arange(nx_gi, dtype=np_real_dtype)
-        - (nx_gi - 1) / 2.0
-    ) * dx_gi
-
-    z_gi = (
-        np.arange(nz_gi, dtype=np_real_dtype)
-        - (nz_gi - 1) / 2.0
-    ) * dz_gi
-
-    Z_gi, X_gi = np.meshgrid(z_gi, x_gi, indexing="ij")
-
-    coords_gi_np = np.stack(
-        [
-            X_gi.reshape(-1),
-            Z_gi.reshape(-1),
-        ],
-        axis=1,
-    ).astype(np_real_dtype)
-
-    coords_gi = jnp.asarray(coords_gi_np, dtype=real_dtype)
+    coords_gi = jnp.asarray(geom.coords_nd().astype(np_real_dtype), dtype=real_dtype)
     dm_gi = jnp.asarray(dm_gi_np, dtype=real_dtype).reshape(-1, 1)
 
     cell_area = dx_gi * dz_gi
@@ -581,6 +347,7 @@ def build_gi_problem(config):
         omega=omega,
         factor=factor,
         real_dtype=real_dtype,
+        cell=(dx_gi, dz_gi),           # cell average at the node whose cell contains the source (singular U0)
     )
 
     U0_gi_c = to_complex_grid(U0_gi, (nz_gi, nx_gi)).astype(complex_dtype)
@@ -629,9 +396,7 @@ def build_gi_problem(config):
     # ------------------------------------------------------------
     arch_cfg = config.get("arch", {})
 
-    K_phys_2d = omega / v_1d.reshape(nz_data, nx_data)
-    K_nd_2d = K_phys_2d * L
-    K_flat = K_nd_2d.flatten().astype(np_real_dtype)
+    K_flat = ((omega / v_1d) * L).astype(np_real_dtype)
 
     k_init = _sample_k_init(K_flat, arch_cfg, problem_cfg, np_real_dtype, real_dtype)
 
@@ -680,6 +445,14 @@ def build_gi_problem(config):
         n_gi=coords_gi.shape[0],
         w_damp=w_damp,
         k_init=k_init,
+
+        grid_spacing=(dz_gi, dx_gi),
+        k0=k0_dimless,
+
+        frequency=frequency,
+        source_phys=s_xz,
+        data_path=str(data_path),
+        geometry=geom,
     )
 
 
@@ -690,8 +463,10 @@ def build_gi_problem(config):
         print(f"  frequency            : {frequency:g} Hz")
         print(f"  background velocity  : v0 = {v0:g}")
         print("Grids")
-        print(f"  validation grid      : {nx_data} x {nz_data}   ({problem.n_data} points)")
-        print(f"  Green-integral grid  : {nx_gi} x {nz_gi}   ({problem.n_gi} points)")
+        print(f"  validation grid      : {nx_data} x {nz_data}   ({problem.n_data} points, GI interior, FD reference)")
+        wavelength = v0 / frequency
+        print(f"  Green-integral grid  : {nx_gi} x {nz_gi}   ({problem.n_gi} points, "
+              f"{wavelength / (geom.dx_nd * L):.3g} x {wavelength / (geom.dz_nd * L):.3g} points per wavelength)")
         print("Solver")
         print(f"  precision            : {precision}")
         print("=" * len(title))
@@ -876,17 +651,16 @@ def build_gi_problem_3d(config):
     source_j = jnp.asarray(source, dtype=real_dtype)
     U0_gi = compute_u0(
         coords=coords_gi, source=source_j, v0=v0, omega=omega, real_dtype=real_dtype,
+        cell=(dx, dy, dz),             # cell average at the node whose cell contains the source (singular U0)
     )
     U0_gi_c = to_complex_grid(U0_gi, grid_shape).astype(complex_dtype)
 
     # ------------------------------------------------------------
     # F[g_0] on the zero-padded grid (3D).
-    self_term = compute_G0_regularized(dx, dz, k0, dy=dy)
     G0_fft, padded_shape = build_green_kernel_fft(
         grid_shape=grid_shape,
         spacing=(dz, dy, dx),
-        background_fn=green_3d_background_fn(k0),
-        self_term_value=self_term,
+        kernel_ft=lambda s, radius: truncated_kernel_ft_3d(s, k0, radius),
         real_dtype=real_dtype,
         complex_dtype=complex_dtype,
     )
@@ -987,6 +761,9 @@ def build_gi_problem_3d(config):
 
         ndim=3,
         grid_shape=grid_shape,
+
+        grid_spacing=(dz, dy, dx),
+        k0=k0,
     )
 
     if verbosity >= 1:

@@ -1,6 +1,6 @@
 """
 NAP-WAVE: A Neural Adaptive Plane-Wave Architecture for High-Frequency Helmholtz Problems.
-Developer: Hamza Kamil | Version: 1.0.0 | Date of release: 09-01-2026
+Developer: Hamza Kamil | Version: 2.0.0 | First release (v1.0.0): 09-01-2026
 """
 
 from importlib.metadata import version as _pkg_version, PackageNotFoundError
@@ -16,7 +16,7 @@ __release_date__ = "2026-09-01"
 try:
     __version__ = _pkg_version("nap_wave")
 except PackageNotFoundError:
-    __version__ = "1.0.0"
+    __version__ = "2.0.0"
 
 print(section("NAP-WAVE"))
 print(kv_block([

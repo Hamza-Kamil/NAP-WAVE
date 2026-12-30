@@ -32,6 +32,7 @@ sys.path.insert(0, str(ROOT))
 
 from nap_wave.problem_setup import build_gi_problem, build_gi_problem_3d, resolve_reference_data_path
 from nap_wave.archs import build_architecture
+from nap_wave.utils import hidden_size
 from nap_wave.lippmann_schwinger import compute_u0
 
 __all__ = [
@@ -77,7 +78,8 @@ def _migrate_legacy_config(config):
     file on disk is never touched) so old checkpoints still evaluate.
 
     Currently handles: the old top-level `adaptive` section (its
-    `stage_iterations` moved into `training.stage_iterations`)."""
+    `stage_iterations` moved into `training.stage_iterations`), and the removed
+    `training.quadrature` option."""
     if config is None:
         return config
     adaptive_cfg = config.get("adaptive")
@@ -88,6 +90,10 @@ def _migrate_legacy_config(config):
             if stage_iterations is not None:
                 training_cfg["stage_iterations"] = stage_iterations
         del config["adaptive"]
+    # training.quadrature was removed (the truncated kernel is always used); predictions do not depend on it.
+    training_cfg = config.get("training")
+    if training_cfg is not None and "quadrature" in training_cfg:
+        del training_cfg["quadrature"]
     return config
 
 
@@ -113,6 +119,12 @@ def find_example_root(checkpoint_path) -> Path:
             break
         here = here.parent
     return Path(checkpoint_path).resolve().parent.parent
+
+
+def _run_dir(checkpoint_path) -> Path:
+    """Results/<run_name>/ of a Results/<run_name>/ckpt/checkpoint_<iteration>.pkl (else its own folder)."""
+    parent = Path(checkpoint_path).resolve().parent
+    return parent.parent if parent.name == "ckpt" else parent
 
 
 def resolve_model_name(checkpoint_path, run_name=None) -> str:
@@ -157,17 +169,17 @@ def is_3d_config(cfg) -> bool:
 # checkpoint.
 # ============================================================
 
-def depth_at_checkpoint(history: dict, epoch) -> int | None:
-    """Adaptive depth at the checkpoint's epoch (nearest-epoch match in
+def depth_at_checkpoint(history: dict, iteration) -> int | None:
+    """Adaptive depth at the checkpoint's iteration (nearest-iteration match in
     history), or None if no adaptive-depth trace is recorded."""
-    if not history or epoch is None:
+    if not history or iteration is None:
         return None
     depths = history.get("adaptive_depth")
-    epochs = history.get("epoch")
-    if not depths or not epochs or len(depths) != len(epochs):
+    iterations = history.get("iteration", history.get("epoch"))      # "epoch": checkpoints saved before the rename
+    if not depths or not iterations or len(depths) != len(iterations):
         return None
-    epochs_arr = np.asarray(epochs, dtype=float)
-    idx = int(np.argmin(np.abs(epochs_arr - float(epoch))))
+    iterations_arr = np.asarray(iterations, dtype=float)
+    idx = int(np.argmin(np.abs(iterations_arr - float(iteration))))
     return int(depths[idx])
 
 
@@ -208,7 +220,7 @@ def compute_predictions_2d(checkpoint_path, base_path=None) -> dict:
 
     config = _migrate_legacy_config(ckpt["config"])
     model_vars = ckpt["model_vars"]
-    epoch = ckpt.get("epoch")
+    iteration = ckpt.get("iteration", ckpt.get("epoch"))
     history = ckpt.get("history", {}) or {}
 
     # Default base_path to this checkpoint's own example root.
@@ -226,7 +238,7 @@ def compute_predictions_2d(checkpoint_path, base_path=None) -> dict:
     problem = build_gi_problem(config)
 
     arch_cfg = config["arch"]
-    depth = depth_at_checkpoint(history, epoch)
+    depth = depth_at_checkpoint(history, iteration)
     if depth is None:
         depth = int(arch_cfg["depth"])
 
@@ -239,6 +251,7 @@ def compute_predictions_2d(checkpoint_path, base_path=None) -> dict:
         k_init=make_k_init(arch_cfg, depth, problem),
         trainable_k=arch_cfg.get("trainable_k", False),
         k_min_clip=arch_cfg.get("k_min_clip", 0.25),
+        hidden=hidden_size(arch_cfg),
     )
 
     # ------------------------------------------------------------
@@ -277,7 +290,7 @@ def compute_predictions_2d(checkpoint_path, base_path=None) -> dict:
         x=x, z=z, xz=xz,
         extent=np.array([float(x.min()), float(x.max()), float(z.min()), float(z.max())]),
         nx_data=nx, nz_data=nz,
-        run_name=ckpt.get("run_name"), epoch=epoch, depth=depth,
+        run_name=ckpt.get("run_name"), iteration=iteration, depth=depth,
         rel_l2=rel_l2,
         model_name=resolve_model_name(checkpoint_path, ckpt.get("run_name")),
         checkpoint_path=str(checkpoint_path),
@@ -399,7 +412,7 @@ def make_report_2d(
         predictions["true_imag"], predictions["pred_imag"], predictions["err_imag"]
     )
     model_name = predictions["model_name"]
-    epoch = predictions["epoch"]
+    iteration = predictions["iteration"]
 
     if x0 is None:
         x0 = float((extent[0] + extent[1]) / 2.0)
@@ -491,9 +504,9 @@ def make_report_2d(
     save_path = None
     if save:
         # Default: the checkpoint's own folder, not a shared reports/ dir.
-        out_dir = Path(out_dir) if out_dir is not None else Path(predictions["checkpoint_path"]).parent
+        out_dir = Path(out_dir) if out_dir is not None else _run_dir(predictions["checkpoint_path"])
         out_dir.mkdir(parents=True, exist_ok=True)
-        save_path = out_dir / f"{model_name}_epoch{epoch}_error_report.png"
+        save_path = out_dir / f"{model_name}_iteration{iteration}_error_report.png"
         fig.savefig(save_path, dpi=250, bbox_inches="tight")
         print(f"  saved -> {save_path}")
     if show:
@@ -671,7 +684,7 @@ def compute_predictions_3d(checkpoint_path, base_path=None, n: int = 121) -> dic
     checkpoint_path = Path(checkpoint_path).resolve()
     ckpt = load_checkpoint(checkpoint_path)
     model_vars = ckpt["model_vars"]
-    epoch = ckpt.get("epoch")
+    iteration = ckpt.get("iteration", ckpt.get("epoch"))
     run_name = ckpt.get("run_name")
 
     example_root = Path(base_path) if base_path is not None else find_example_root(checkpoint_path)
@@ -689,8 +702,8 @@ def compute_predictions_3d(checkpoint_path, base_path=None, n: int = 121) -> dic
         ]:
             if cfg["problem"].get(key) is None and key in live_cfg.problem:
                 cfg["problem"][key] = live_cfg.problem[key]
-        if cfg["arch"].get("width") is None:
-            cfg["arch"]["width"] = live_cfg.arch.width
+        if cfg["arch"].get("width") is None and cfg["arch"].get("num_basis_functions") is None:
+            cfg["arch"]["num_basis_functions"] = live_cfg.arch.num_basis_functions   # width computed in validation
 
     # Override with this checkpoint's own example root (2D path does the same).
     cfg["problem"]["base_path"] = str(example_root)
@@ -713,6 +726,7 @@ def compute_predictions_3d(checkpoint_path, base_path=None, n: int = 121) -> dic
         coord_dim=problem.input_dim,
         k_init=getattr(problem, "k_init", None),
         trainable_k=arch_cfg.get("trainable_k", False), k_min_clip=arch_cfg.get("k_min_clip", 0.25),
+        hidden=hidden_size(arch_cfg),
     )
 
     extent = [float(v) for v in pc.domain]
@@ -756,7 +770,7 @@ def compute_predictions_3d(checkpoint_path, base_path=None, n: int = 121) -> dic
         exact_faces=exact_faces, pred_faces=pred_faces, err_faces=err_faces,
         exact_slices=exact_slices, pred_slices=pred_slices, err_slices=err_slices,
         grid_shape=problem.grid_shape, w_damp=problem.w_damp, metric_points=int(u_ref_c.size),
-        run_name=run_name, epoch=epoch, depth=depth,
+        run_name=run_name, iteration=iteration, depth=depth,
         rel_l2=rel_l2,
         model_name=resolve_model_name(checkpoint_path, run_name),
         checkpoint_path=str(checkpoint_path),
@@ -810,9 +824,9 @@ def make_report_3d(
 
     save_path = None
     if save:
-        out_dir = Path(out_dir) if out_dir is not None else Path(predictions["checkpoint_path"]).parent
+        out_dir = Path(out_dir) if out_dir is not None else _run_dir(predictions["checkpoint_path"])
         out_dir.mkdir(parents=True, exist_ok=True)
-        save_path = out_dir / f"{predictions['model_name']}_epoch{predictions['epoch']}_error_report_3d.png"
+        save_path = out_dir / f"{predictions['model_name']}_iteration{predictions['iteration']}_error_report_3d.png"
         fig.savefig(save_path, dpi=200, bbox_inches="tight")
         print(f"  saved -> {save_path}")
     plt.close(fig)
@@ -913,7 +927,7 @@ def main():
         predictions = compute_predictions_3d(checkpoint_path, base_path=example_root, n=args.n)
         print(f"model      : {predictions['model_name']}  (3D)")
         print(f"run_name   : {predictions['run_name']}")
-        print(f"epoch      : {predictions['epoch']}")
+        print(f"iteration      : {predictions['iteration']}")
         print(f"depth      : {predictions['depth']}")
         gz, gy, gx = predictions['grid_shape']
         print(f"GI grid    : {gz} x {gy} x {gx}   w_damp: {predictions['w_damp']}")
@@ -927,7 +941,7 @@ def main():
         predictions = compute_predictions_2d(checkpoint_path, base_path=example_root)
         print(f"model      : {predictions['model_name']}  (2D)")
         print(f"run_name   : {predictions['run_name']}")
-        print(f"epoch      : {predictions['epoch']}")
+        print(f"iteration      : {predictions['iteration']}")
         print(f"depth      : {predictions['depth']}")
         print(f"grid       : {predictions['nx_data']} x {predictions['nz_data']}")
         print(f"rel_L2     : {predictions['rel_l2']:.6e}  ({predictions['rel_l2'] * 100:.4f}%)")
@@ -935,9 +949,7 @@ def main():
         if args.save_npz:
             out_path = args.npz_out
             if out_path is None:
-                stem = checkpoint_path.stem
-                out_name = stem.replace("_checkpoint", "_predictions_reeval") + ".npz"
-                out_path = checkpoint_path.with_name(out_name)
+                out_path = _run_dir(checkpoint_path) / f"{checkpoint_path.stem}_predictions_reeval.npz"
             save_predictions_npz(predictions, out_path)
             print(f"saved -> {out_path}")
 

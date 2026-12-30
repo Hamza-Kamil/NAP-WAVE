@@ -1,11 +1,12 @@
 """
 Training loop: each iteration solves the linear coefficients c by
-regularized least squares, then updates theta by one Adam step on the
-Green-integral loss, with an adaptive-depth schedule that grows the
+regularized least squares, then updates theta by one Adam (or SOAP) step on
+the Green-integral loss (optionally spectrally filtered), with an
+adaptive-depth schedule that grows the
 network and warm-starts new layers at prescribed stage boundaries.
 """
 
-import os, glob, time, numpy as np
+import os, glob, json, time, numpy as np
 from functools import partial
 
 import jax, jax.numpy as jnp
@@ -14,6 +15,7 @@ import optax
 
 from .archs import build_architecture
 from .loss import build_optimizer, build_lr_schedule, build_loss
+from .precond import filter_from_B, balancing_B
 from .least_squares import (
     get_ls_reg,
     make_jitted_ls_core,
@@ -25,12 +27,16 @@ from .utils import (
     cast_tree_precision,
     tree_to_numpy,
     save_pickle,
+    load_pickle,
+    find_latest_checkpoint,
     flatten_param_count,
     is_oom_error,
     make_run_name,
     rule,
     section,
     kv_block,
+    TableLogger,
+    hidden_size,
     validate_config,
 )
 
@@ -41,7 +47,7 @@ from .utils import (
 
 class Trainer:
     """JAX-Flax trainer for u(x) = sum_j c_j phi_j(x; theta); c_j always
-    solved by least squares, theta by Adam."""
+    solved by least squares, theta by Adam or SOAP (optimizer.trunk_optimizer)."""
 
     def __init__(self, problem, config, custom_loss_fn=None):
         validate_config(config)
@@ -77,22 +83,22 @@ class Trainer:
         )
 
         self.verbosity = problem_cfg.get("verbosity", 1)
+        self.table_logger = TableLogger(self.problem_name)
 
         base_path = problem_cfg.get("base_path", ".")
 
 
-        self.output_dir = os.path.join(base_path, "Results")
+        # Results/<run_name>/{metrics.csv, ckpt/checkpoint_<iteration>.pkl, ckpt/config.json},
+        # the layout of NAP-WAVE-Operator.
+        self.output_dir = os.path.join(base_path, "Results", self.run_name)
         os.makedirs(self.output_dir, exist_ok=True)
 
-        self.metrics_path = os.path.join(
-            self.output_dir,
-            f"{self.run_name}_metrics.npy",
-        )
-
-        self.checkpoint_path = os.path.join(
-            self.output_dir,
-            f"{self.run_name}_checkpoint.pkl",
-        )
+        self.ckpt_dir = os.path.join(self.output_dir, "ckpt")
+        os.makedirs(self.ckpt_dir, exist_ok=True)
+        self.metrics_path = os.path.join(self.output_dir, "metrics.csv")
+        self.config_path = os.path.join(self.ckpt_dir, "config.json")
+        with open(self.config_path, "w") as f:
+            json.dump(config.to_dict() if hasattr(config, "to_dict") else dict(config), f, indent=2, default=str)
 
         seed = int(config["problem"].get("seed", 1999))
         self.rng = jax.random.PRNGKey(seed)
@@ -111,7 +117,7 @@ class Trainer:
         # Training always starts at depth 1 and grows to arch['depth'].
         stage_cfg = config.get("training", {})
         self.adaptive_final_depth = int(arch_cfg.get("depth", 5))
-        self.adaptive_stage_start_epoch = 0
+        self.adaptive_stage_start_iteration = 0
         self.current_depth = 1
 
         if self.adaptive_final_depth < 1:
@@ -166,11 +172,30 @@ class Trainer:
         }
 
         # ------------------------------------------------------------
+        # LS regularization (needed by the automatic filter strength)
+        # ------------------------------------------------------------
+        ls_cfg = config.get("least_squares", {})
+
+        self.ls_reg_start = ls_cfg.get("ls_reg_start", 1e-1)
+        self.ls_reg_end = ls_cfg.get("ls_reg_end", 1e-4)
+
+        # ------------------------------------------------------------
+        # Spectral-filter preconditioning (training.use_precond)
+        # ------------------------------------------------------------
+        train_cfg_precond = config.get("training", {})
+        self.precond = bool(train_cfg_precond.get("use_precond", False))
+        self.precond_B = None
+        self.precond_W = None
+        if self.precond:
+            self._setup_precond(train_cfg_precond.get("precond_B", "auto"))
+
+        # ------------------------------------------------------------
         # Build loss
         # ------------------------------------------------------------
         self.loss_fn = build_loss(
             config=config,
             custom_loss_fn=custom_loss_fn,
+            precond_W=self.precond_W,
         )
 
         self.aux_loss_state = {}
@@ -184,31 +209,31 @@ class Trainer:
         # ------------------------------------------------------------
         train_cfg = config["training"]
 
-        # Total iteration budget is the stage table's sum, not training.epochs.
-        self.epochs = sum(self.adaptive_stage_iterations)
+        # Total iteration budget is the stage table's sum, not training.iterations.
+        self.iterations = sum(self.adaptive_stage_iterations)
 
         self._batch_size_uses_problem_default = "batch_size" not in train_cfg
         self.batch_size = int(train_cfg.get("batch_size", problem.n_data))
         self.print_every = int(train_cfg.get("print_every", 100))
         self.save_every = int(train_cfg.get("save_every", 1000))
-        self.save_at_epochs = set(
-            int(e) for e in train_cfg.get("save_at_epochs", [])
+        self.save_at_iterations = set(
+            int(e) for e in train_cfg.get("save_at_iterations", train_cfg.get("save_at_epochs", []))   # older name
         )
 
-        # print_every/save_every=0 disable that cadence (the final epoch
+        # print_every/save_every=0 disable that cadence (the final iteration
         # still always prints/saves).
         if self.verbosity > 1 and self.print_every == 0:
             print(
-                "[log] training.print_every=0 -- no per-epoch console line "
-                "will be printed (still prints on the final epoch).",
+                "[log] training.print_every=0 -- no per-iteration console line "
+                "will be printed (still prints on the final iteration).",
                 flush=True,
             )
 
         if self.verbosity > 1 and self.save_every == 0:
             print(
                 "[checkpoint] training.save_every=0 -- no periodic checkpoint "
-                "will be saved (still saves on the final epoch, or on any "
-                "epoch listed in save_at_epochs).",
+                "will be saved (still saves on the final iteration, or on any "
+                "iteration listed in save_at_iterations).",
                 flush=True,
             )
 
@@ -225,7 +250,7 @@ class Trainer:
         # Gradient-norm clipping is set at 1.0.
         self.grad_clip_norm = 1.0
 
-        # keep_chpts=m keeps only the last m epoch checkpoints. m=0 saves
+        # keep_chpts=m keeps only the last m iteration checkpoints. m=0 saves
         # none. keep_chpts=None saves every checkpoint (no pruning).
         keep_chpts_cfg = train_cfg.get("keep_chpts", None)
         if keep_chpts_cfg in (None, ""):
@@ -240,20 +265,15 @@ class Trainer:
 
         if self.verbosity > 1 and self.keep_chpts == 0:
             print(
-                "[checkpoint] training.keep_chpts=0 -- no epoch checkpoints "
+                "[checkpoint] training.keep_chpts=0 -- no iteration checkpoints "
                 "will be saved. Use keep_chpts=None (not 0) to save every "
                 "checkpoint.",
                 flush=True,
             )
 
         # ------------------------------------------------------------
-        # LS settings
+        # LS settings (ls_reg_start/ls_reg_end are read above)
         # ------------------------------------------------------------
-        ls_cfg = config.get("least_squares", {})
-
-        self.ls_reg_start = ls_cfg.get("ls_reg_start", 1e-1)
-        self.ls_reg_end = ls_cfg.get("ls_reg_end", 1e-4)
-
         # Column batching is automatic (backs off by half on OOM).
         self.column_batch = None
 
@@ -263,6 +283,7 @@ class Trainer:
         self.opt_state = self.optimizer.init(self.model_vars["params"])
 
         self.jitted_optax_step = self.make_jitted_optax_step()
+        self.jitted_loss = self.make_jitted_loss()
 
         # ------------------------------------------------------------
         # Fused JIT LS solver (basis build + GI assembly + ridge solve,
@@ -283,8 +304,8 @@ class Trainer:
     # ============================================================
 
     def _configure_optimizer(self, opt_cfg, reset_state):
-        """Build the Adam optimizer + LR schedule from config["optimizer"]."""
-        self.trunk_optimizer_name = "adam"
+        """Build the trunk optimizer (Adam or SOAP) + LR schedule from config["optimizer"]."""
+        self.trunk_optimizer_name = str(opt_cfg.get("trunk_optimizer", "adam")).lower()
 
         lr_or_schedule = build_lr_schedule(
             lr=opt_cfg.get("lr", 1e-3),
@@ -295,6 +316,7 @@ class Trainer:
         self.optimizer_family, self.optimizer = build_optimizer(
             trunk_optimizer=self.trunk_optimizer_name,
             lr=lr_or_schedule,
+            soap_precond_every=opt_cfg.get("soap_precond_every", 10),
         )
 
         if reset_state:
@@ -306,6 +328,33 @@ class Trainer:
             # init already infers dtype from params_for_opt -- no extra cast needed.
             self.opt_state = self.optimizer.init(params_for_opt)
             self.jitted_optax_step = self.make_jitted_optax_step()
+            self.jitted_loss = self.make_jitted_loss()
+
+    # ============================================================
+    # Spectral-filter preconditioning
+    # ============================================================
+
+    def _setup_precond(self, B):
+        """Spectral filter W(B); B = "auto" computes the balancing value of eq. 28 from the Born residual spectrum."""
+        p = self.problem
+        if p.grid_spacing is None or p.k0 is None:
+            raise ValueError("training.use_precond needs a problem with grid_spacing and k0 (build_gi_problem*).")
+        grid_shape = p.grid_shape or (p.nz_gi, p.nx_gi)
+        auto = isinstance(B, str) and B.lower() == "auto"
+        self.precond_B = self._auto_precond_B(grid_shape) if auto else float(B)
+        self.precond_W = jnp.asarray(
+            filter_from_B(grid_shape, p.grid_spacing, p.k0, self.precond_B),
+            dtype=self.real_dtype,
+        )
+
+    def _auto_precond_B(self, grid_shape):
+        """Balancing B (spectral-filter paper, eq. 28) from the power spectrum of the GI residual at u_s = 0, which
+        is -f (the Born field). It depends only on the medium, the frequency, the grid and the source."""
+        p = self.problem
+        u0 = jnp.zeros(tuple(grid_shape), dtype=self.complex_dtype)
+        R = -np.asarray(p.lisch_operator_complex(Us_c=u0, w_damp=(0,) * len(grid_shape))).reshape(grid_shape)
+        L = np.abs(np.fft.fftn(R)) ** 2
+        return balancing_B(L, grid_shape, p.grid_spacing, p.k0)
 
     # ============================================================
     # Adaptive-depth helpers
@@ -341,8 +390,18 @@ class Trainer:
             coord_dim=self.problem.input_dim,
             k_init=self._make_k_init_for_depth(depth),
             k_min_clip=arch_cfg.get("k_min_clip", 0.25),
+            hidden=hidden_size(arch_cfg),
             verbosity=self.verbosity,
         )
+
+    def _param_count_final(self):
+        """Real parameters of the network at its final depth (shapes only, no allocation); the LS coefficients
+        are not counted."""
+        model = self._build_model_for_depth(self.adaptive_final_depth)
+        dummy = jnp.zeros((1, self.problem.input_dim), dtype=self.real_dtype)
+        shapes = jax.eval_shape(model.init, jax.random.PRNGKey(0), dummy)
+        params = {k: v for k, v in shapes["params"].items() if not k.startswith("coeff_")}
+        return int(sum(np.prod(x.shape) for x in jax.tree_util.tree_leaves(params)))
 
     def _init_model_vars_for_depth(self, depth):
         """Initialize a fresh parameter tree for a model of a given depth."""
@@ -483,7 +542,7 @@ class Trainer:
         depths = list(range(first, last + 1))
         n_stages = len(depths)
 
-        T_total = int(self.epochs)
+        T_total = int(self.iterations)
 
         lengths = list(self.adaptive_stage_iterations)
 
@@ -525,6 +584,7 @@ class Trainer:
     def _rebuild_data_dependent_jitted_functions(self):
         """Rebuild JIT closures because they close over the model and problem."""
         self.jitted_optax_step = self.make_jitted_optax_step()
+        self.jitted_loss = self.make_jitted_loss()
 
         self.ls_solver = None
         self._ls_solver_column_batch = None
@@ -533,7 +593,7 @@ class Trainer:
         """Rebuild JIT closures after changing the adaptive model."""
         self._rebuild_data_dependent_jitted_functions()
 
-    def _grow_adaptive_model(self, new_depth, epoch=None):
+    def _grow_adaptive_model(self, new_depth, iteration=None):
         """
         Grow from depth ell to ell+1: layers 1..ell-1 and their Adam moments are copied.
         """
@@ -556,8 +616,8 @@ class Trainer:
         }
         self.current_depth = int(new_depth)
 
-        if epoch is not None:
-             self.adaptive_stage_start_epoch = int(epoch)
+        if iteration is not None:
+             self.adaptive_stage_start_iteration = int(iteration)
 
 
         fresh_state = self.optimizer.init(self.model_vars["params"])
@@ -577,13 +637,13 @@ class Trainer:
                 flush=True,
             )
 
-    def _grow_adaptive_model_if_scheduled(self, epoch):
+    def _grow_adaptive_model_if_scheduled(self, iteration):
         boundaries = self._adaptive_boundaries()
         while (
             self.current_depth < self.adaptive_final_depth
-            and epoch >= boundaries[self.current_depth - 1]
+            and iteration >= boundaries[self.current_depth - 1]
         ):
-            self._grow_adaptive_model(self.current_depth + 1, epoch=epoch)
+            self._grow_adaptive_model(self.current_depth + 1, iteration=iteration)
 
     def _cast_problem_to_precision(self):
         """
@@ -735,32 +795,25 @@ class Trainer:
     # Save checkpoint and predictions
     # ============================================================
 
-    def save_checkpoint(self, epoch=None, primary=False):
-        # primary=True writes the plain "<run_name>_checkpoint.pkl" (final
-        # model); otherwise writes an epoch-numbered snapshot, pruned by
-        # keep_chpts.
-        is_primary = primary or epoch is None
-
-        # keep_chpts=0 disables epoch checkpoints entirely -- skip before
-        # doing any work (the primary self.checkpoint_path save is
-        # unaffected).
-        if not is_primary and self.keep_chpts == 0:
+    def save_checkpoint(self, iteration, final=False):
+        """ckpt/checkpoint_<iteration>.pkl, pruned to the last keep_chpts. keep_chpts=0 skips the periodic
+        checkpoints; the final one (final=True) is always written."""
+        if not final and self.keep_chpts == 0:
             return
 
-        path = self.checkpoint_path if is_primary else os.path.join(
-            self.output_dir,
-            f"{self.run_name}_checkpoint_epoch_{epoch}.pkl",
-        )
+        path = os.path.join(self.ckpt_dir, f"checkpoint_{iteration}.pkl")
 
         checkpoint = {
             "run_name": self.run_name,
-            "epoch": epoch,
+            "iteration": iteration,
+            "current_depth": self.current_depth,
             "model_vars": tree_to_numpy(self.model_vars),
             "opt_state": tree_to_numpy(self.opt_state)
             if self.opt_state is not None
             else None,
             "config": self.config,
             "history": self.history,
+            "precond_B": self.precond_B,
         }
 
         save_pickle(path, checkpoint)
@@ -768,28 +821,43 @@ class Trainer:
         if self.verbosity >= 2:
             print(f"[checkpoint] saved -> {path}", flush=True)
 
-        if not is_primary:
-            self._prune_old_checkpoints()
+        self._prune_old_checkpoints()
+
+    def load_checkpoint(self, path=None):
+        """Load ckpt/checkpoint_<iteration>.pkl (default: the latest) into this trainer: the network is rebuilt
+        at the checkpoint's depth. Returns the checkpoint dict."""
+        path = path or find_latest_checkpoint(self.ckpt_dir)
+        if path is None:
+            raise FileNotFoundError(f"No checkpoint in {self.ckpt_dir}")
+        ck = load_pickle(path)
+        depth = int(ck.get("current_depth", self.adaptive_final_depth))
+        if depth != self.current_depth:
+            self._grow_adaptive_model(depth)
+        self.model_vars = cast_tree_precision(
+            jax.tree_util.tree_map(jnp.asarray, ck["model_vars"]),
+            self.real_dtype, self.complex_dtype,
+        )
+        return ck
 
     def _prune_old_checkpoints(self):
-        """Delete epoch checkpoints beyond the last keep_chpts."""
+        """Delete iteration checkpoints beyond the last keep_chpts (at least the latest one is kept)."""
         if self.keep_chpts is None:
             return
 
-        prefix = f"{self.run_name}_checkpoint_epoch_"
-        pattern = os.path.join(self.output_dir, f"{prefix}*.pkl")
+        prefix = "checkpoint_"
+        pattern = os.path.join(self.ckpt_dir, f"{prefix}*.pkl")
 
-        def epoch_of(path):
+        def iteration_of(path):
             name = os.path.basename(path)
-            epoch_str = name[len(prefix):-len(".pkl")]
             try:
-                return int(epoch_str)
+                return int(name[len(prefix):-len(".pkl")])
             except ValueError:
                 return -1
 
-        existing = sorted(glob.glob(pattern), key=epoch_of)
+        existing = sorted(glob.glob(pattern), key=iteration_of)
+        keep = max(1, self.keep_chpts)
 
-        for old_path in existing[:len(existing) - self.keep_chpts]:
+        for old_path in existing[:len(existing) - keep]:
             try:
                 os.remove(old_path)
                 if self.verbosity >= 2:
@@ -797,14 +865,26 @@ class Trainer:
             except OSError:
                 pass
 
+    def write_metrics(self):
+        """One CSV (as in NAP-WAVE-Operator): iteration, wall time, ms per iteration (mean since the previous
+        row), depth, learning rate, GI loss, relative L2 error (%) against the FD reference."""
+        h = self.history
+        header = "iteration,wall_time_s,iter_time_ms,depth,lr,loss,l2_error_percent"
+        with open(self.metrics_path, "w") as f:
+            f.write(header + "\n")
+            for e, t, it, d, lr, loss, err in zip(h["iteration"], h["time_elapsed"], h["iter_time"],
+                                                  h["adaptive_depth"], h["lr"], h["loss"], h["rel_l2_complex"]):
+                f.write(f"{e},{t:.3f},{1000.0 * it:.4f},{d},{lr:.6e},{loss:.6e},{100.0 * err:.6e}\n")
+
     # ============================================================
     # History
     # ============================================================
 
     def _init_history(self):
         return {
-            "epoch": [],
+            "iteration": [],
             "time_elapsed": [],
+            "iter_time": [],
             "loss": [],
 
             # full complex metrics only
@@ -826,6 +906,10 @@ class Trainer:
             "adaptive_stage_lengths": self._adaptive_stage_lengths(),
             "g0_regularization": "circle",
             "g0_reg_tag": "cirlc",
+            "quadrature": "truncated_kernel",
+            "frequency": getattr(self.problem, "frequency", None),
+            "use_precond": self.precond,
+            "precond_B": self.precond_B,
             "adaptive_depth": [],
         }
 
@@ -833,10 +917,10 @@ class Trainer:
     # LS update
     # ============================================================
 
-    def solve_coefficients_ls(self, epoch, batch_indices):
+    def solve_coefficients_ls(self, iteration, batch_indices):
         current_ls_reg = get_ls_reg(
-            epoch=epoch,
-            total_epochs=self.epochs,
+            iteration=iteration,
+            total_iterations=self.iterations,
             ls_reg_start=self.ls_reg_start,
             ls_reg_end=self.ls_reg_end,
         )
@@ -855,6 +939,7 @@ class Trainer:
                         model=self.model,
                         problem=self.problem,
                         column_batch=column_batch,
+                        precond_W=self.precond_W,
                     )
                     self._ls_solver_column_batch = column_batch
 
@@ -922,7 +1007,7 @@ class Trainer:
         # donate_argnums=(0, 1): params/opt_state are dead once the caller
         # reassigns them, so XLA can reuse their memory for the outputs.
         @partial(jax.jit, donate_argnums=(0, 1))
-        def step(params, opt_state, batch_indices, epoch, aux_loss_state):
+        def step(params, opt_state, batch_indices, iteration, aux_loss_state):
             params = cast_tree_precision(params, real_dtype, complex_dtype)
             opt_state = cast_tree_precision(opt_state, real_dtype, complex_dtype)
 
@@ -934,7 +1019,7 @@ class Trainer:
                     model_vars=model_vars,
                     state=problem,
                     batch_indices=batch_indices,
-                    epoch=epoch,
+                    iteration=iteration,
                     aux_state=aux_loss_state,
                 )
 
@@ -975,21 +1060,53 @@ class Trainer:
         return step
 
 
+    def make_jitted_loss(self):
+        """JIT-compiled GI loss at the current parameters (no gradient, no update): the loss of a logged iteration."""
+        model = self.model
+        problem = self.problem
+        loss_fn = self.loss_fn
+        real_dtype = self.real_dtype
+        complex_dtype = self.complex_dtype
+
+        @jax.jit
+        def loss_only(params, batch_indices, iteration, aux_loss_state):
+            params = cast_tree_precision(params, real_dtype, complex_dtype)
+            loss_value, _ = loss_fn(
+                model=model,
+                model_vars={"params": params},
+                state=problem,
+                batch_indices=batch_indices,
+                iteration=iteration,
+                aux_state=aux_loss_state,
+            )
+            return jnp.asarray(loss_value, dtype=real_dtype)
+
+        return loss_only
+
+    def loss_value(self, batch_indices, iteration):
+        """GI loss of the current state (theta and its least-squares coefficients)."""
+        return self.jitted_loss(
+            self.model_vars["params"],
+            batch_indices,
+            jnp.asarray(iteration),
+            self.aux_loss_state,
+        )
+
     # ============================================================
     # One optimizer step
     # ============================================================
 
-    def optimizer_step(self, batch_indices, epoch):
+    def optimizer_step(self, batch_indices, iteration):
         """One JIT-compiled Adam step ."""
         # No eager precision cast: params are already at the right
         # precision, and jitted_optax_step casts internally anyway.
-        epoch_arr = jnp.asarray(epoch)
+        iteration_arr = jnp.asarray(iteration)
 
         new_params, self.opt_state, loss_value, self.aux_loss_state = self.jitted_optax_step(
             self.model_vars["params"],
             self.opt_state,
             batch_indices,
-            epoch_arr,
+            iteration_arr,
             self.aux_loss_state,
         )
 
@@ -1001,16 +1118,16 @@ class Trainer:
     # Logging
     # ============================================================
 
-    def current_lr(self, epoch):
+    def current_lr(self, iteration):
         opt_cfg = self.config["optimizer"]
 
         lr0 = float(opt_cfg.get("lr", 1e-3))
         decay_steps = float(opt_cfg.get("decay_steps", 1000))
         decay_rate = float(opt_cfg.get("decay_rate", 0.9))
 
-        local_epoch = int(epoch)
+        local_iteration = int(iteration)
 
-        return lr0 * decay_rate ** (local_epoch / decay_steps)
+        return lr0 * decay_rate ** (local_iteration / decay_steps)
 
     def evaluate_metrics(self, loss_value=None):
         coords = self.problem.coords_data
@@ -1050,9 +1167,10 @@ class Trainer:
             "rel_l2_complex_sq": float(jax.device_get(rel_l2_complex_sq)),
         }
     
-    def append_history(self, epoch, elapsed, metrics, current_lr, ls_info=None):
-        self.history["epoch"].append(epoch)
+    def append_history(self, iteration, elapsed, metrics, current_lr, ls_info=None, iter_time=None):
+        self.history["iteration"].append(iteration)
         self.history["time_elapsed"].append(elapsed)
+        self.history["iter_time"].append(float(iter_time or 0.0))   # mean s/iteration since the previous row
 
         self.history["loss"].append(metrics["loss"])
         self.history["rel_l2_complex"].append(metrics["rel_l2_complex"])
@@ -1065,58 +1183,51 @@ class Trainer:
         else:
             self.history["ls_reg"].append(np.nan)
 
-    def print_epoch(self, epoch, metrics, current_lr, iter_time=None, ls_info=None):
-        if self.verbosity >= 1:
-            total_width = len(str(self.epochs))
-
-            # rel_l2_complex is stored as a raw fraction (||err|| / ||true||);
-            # *100 here is only for display.
-            fields = [
-                f"epoch {epoch:>{total_width}d}/{self.epochs}",
-                f"depth {self.current_depth}/{self.adaptive_final_depth}",
-                f"loss {metrics['loss']:.3e}",
-                f"rel_L2 {metrics['rel_l2_complex'] * 100:7.4f}%",
-            ]
-            if iter_time is not None:
-                fields.append(f"{iter_time:.3f}s/it")
-            if self.verbosity >= 2 and ls_info is not None:
-                fields.append(
-                    f"col_batch {ls_info.get('column_batch')}/"
-                    f"{ls_info.get('n_basis')} "
-                    f"(x{ls_info.get('n_column_batches')})"
-                )
-
-            msg = f"[{self.problem_name}] " + "  │  ".join(fields)
-            print(msg, flush=True)
+    def print_iteration(self, iteration, metrics, current_lr, iter_time=None, ls_info=None):
+        """One timestamped table per logged iteration (NAP-WAVE-Operator style)."""
+        if self.verbosity < 1:
+            return
+        # rel_l2_complex is stored as a raw fraction (||err|| / ||true||); *100 only for display.
+        rows = [
+            ["depth", f"{self.current_depth} / {self.adaptive_final_depth}"],
+            ["Loss", f"{metrics['loss']:.3e}"],
+            ["l2_error", f"{100.0 * metrics['rel_l2_complex']:.3f} %"],
+        ]
+        if self.verbosity >= 2 and ls_info is not None:
+            rows.append(["LS column batch", f"{ls_info.get('column_batch')} / {ls_info.get('n_basis')} "
+                                            f"(x{ls_info.get('n_column_batches')})"])
+        time_str = f"Time: {1000.0 * iter_time:.2f} ms" if iter_time else "Time: n/a"   # no timed iteration yet
+        self.table_logger.log_table(f"Iter: {iteration:3d}", time_str, rows)
 
 
-    def save_epoch(self, epoch):
-        np.save(self.metrics_path, self.history, allow_pickle=True)
-        self.save_checkpoint(epoch=epoch)
+    def save_iteration(self, iteration):
+        self.write_metrics()
+        self.save_checkpoint(iteration=iteration)
 
 
-    def log_epoch(self, epoch, elapsed, loss, ls_info=None, save=False,
+    def log_iteration(self, iteration, elapsed, loss, ls_info=None, save=False,
                   print_msg=False, log_metrics=False, iter_time=None):
         if not print_msg and not save and not log_metrics:
             return
 
-        current_lr = self.current_lr(epoch)
+        current_lr = self.current_lr(iteration)
 
         metrics = self.evaluate_metrics(loss)
 
         # History row cadence is log_metrics OR save, independent of print_msg.
         if log_metrics or save:
             self.append_history(
-                epoch=epoch,
+                iteration=iteration,
                 elapsed=elapsed,
                 metrics=metrics,
                 current_lr=current_lr,
                 ls_info=ls_info,
+                iter_time=iter_time,
             )
 
         if print_msg:
-            self.print_epoch(
-                epoch=epoch,
+            self.print_iteration(
+                iteration=iteration,
                 metrics=metrics,
                 current_lr=current_lr,
                 iter_time=iter_time,
@@ -1124,7 +1235,7 @@ class Trainer:
             )
 
         if save:
-            self.save_epoch(epoch)
+            self.save_iteration(iteration)
 
     # ============================================================
     # Main fit + evaluate loop
@@ -1148,27 +1259,47 @@ class Trainer:
                 else "disabled (fixed depth=1)"
             )
 
+            p = self.problem
+            grid_shape = tuple(p.grid_shape or (p.nz_gi, p.nx_gi))
+            ppw = " x ".join(f"{1.0 / h:.3g}" for h in (p.grid_spacing or ())[::-1])   # L = wavelength
+            rows = []
+            if getattr(p, "frequency", None):
+                rows.append(("frequency", f"{p.frequency:g} Hz"))
+            rows.append(("grid", (f"{ppw} points per wavelength  ·  " if ppw else "")
+                         + "GI grid " + " x ".join(str(n) for n in grid_shape)))
+
             print()
             print(section(self.problem_name))
-            print(kv_block([
+            print(kv_block(rows + [
                 ("backend", f"{jax.default_backend()}  ·  {jax.devices()}"),
                 ("basis functions", f"{n_basis:,}"),
-                ("parameters", f"{flatten_param_count(self.model_vars['params']):,}"),
+                ("parameters", f"{self._param_count_final():,} at depth {self.adaptive_final_depth}"
+                               + (f" (hidden {hidden_size(self.config['arch'])} + heads)"
+                                  if hidden_size(self.config["arch"]) else "")),
                 ("optimizer", f"{trunk} [trunk]  ·  least squares [coeffs]"),
+                ("quadrature", "truncated kernel"),
+                ("spectral filter", f"B = {self.precond_B:.4g}" if self.precond else "off"),
                 ("adaptive", [adaptive_row, f"stages {self.adaptive_stage_iterations}"]),
-                ("metrics file", self.metrics_path),
+                ("saved in", self.output_dir),
             ]))
             print(rule())
             print()
 
         t_start = time.perf_counter()
+        # Time per iteration: mean over the iterations since the last logged row, excluding the
+        # first step after a (re)compile (start and every depth change), as in NAP-WAVE-Operator.
+        win_time, win_n, last_iter_time = 0.0, 0, 0.0
+        warm = True
 
         # Hybrid LS/neural optimization with adaptive depth.
-        for epoch in range(self.epochs + 1):
+        for iteration in range(self.iterations + 1):
             self._refresh_problem_data_if_changed()
-            self._grow_adaptive_model_if_scheduled(epoch)
+            depth_before = self.current_depth
+            self._grow_adaptive_model_if_scheduled(iteration)
+            if self.current_depth != depth_before:
+                warm = True
 
-            epoch_t0 = time.perf_counter() if self.time_iterations else None
+            iteration_t0 = time.perf_counter()
 
             # Training always uses the GI loss, evaluated on the full grid.
             batch_indices = None
@@ -1176,46 +1307,63 @@ class Trainer:
             # LS solve for c: build Phi, assemble B = Phi - G Phi,
             # solve (B^* B + mu I) c = B^* f.
             ls_info = self.solve_coefficients_ls(
-                epoch=epoch,
+                iteration=iteration,
                 batch_indices=batch_indices,
             )
-
-            # Adam step for theta. Gradients w.r.t. (coeff_real, coeff_imag)
-            # are always masked to zero, so only theta moves.
-            loss = self.optimizer_step(
-                batch_indices=batch_indices,
-                epoch=epoch,
-            )
-
-            elapsed = time.perf_counter() - t_start
-
-            # Wall time of this iteration.
-            iter_time = (time.perf_counter() - epoch_t0) if epoch_t0 is not None else None
+            jax.block_until_ready(self.model_vars)
+            step_time = time.perf_counter() - iteration_t0
 
             # ----------------------------------------------------
             # 3. Print / save
             # ----------------------------------------------------
+            # Iteration i is logged after its LS solve and before its theta step: the logged state is theta after
+            # i steps with its own least-squares coefficients (iteration 0 = the initial basis, no step).
             # print_every=0 disables that cadence (still fires on do_final).
             # Metrics history logs on the same cadence as the console line.
-            do_print = self.print_every > 0 and epoch % self.print_every == 0
+            do_print = self.print_every > 0 and iteration % self.print_every == 0
             # save_every=0, like print_every=0, disables that cadence (still
             # fires on do_final) -- guarded to avoid a ZeroDivisionError.
             do_save = (
-                (self.save_every > 0 and epoch % self.save_every == 0)
-                or epoch in self.save_at_epochs
+                (self.save_every > 0 and iteration % self.save_every == 0)
+                or iteration in self.save_at_iterations
             )
-            do_final = epoch == self.epochs
+            do_final = iteration == self.iterations
 
-            self.log_epoch(
-                epoch=epoch,
-                elapsed=elapsed,
-                loss=loss,
-                ls_info=ls_info,
-                save=do_save or do_final,
-                print_msg=do_print or do_final,
-                log_metrics=do_print or do_final,
-                iter_time=iter_time,
-            )
+            if do_print or do_save or do_final:
+                loss = self.loss_value(batch_indices=batch_indices, iteration=iteration)
+
+                if win_n > 0:
+                    last_iter_time = win_time / win_n
+                win_time, win_n = 0.0, 0
+
+                self.log_iteration(
+                    iteration=iteration,
+                    elapsed=time.perf_counter() - t_start,
+                    loss=loss,
+                    ls_info=ls_info,
+                    save=do_save or do_final,
+                    print_msg=do_print or do_final,
+                    log_metrics=do_print or do_final,
+                    iter_time=last_iter_time,
+                )
+
+            # Adam/SOAP step for theta (not after the last iteration: `iterations` steps in all). Gradients w.r.t.
+            # (coeff_real, coeff_imag) are always masked to zero, so only theta moves.
+            if iteration < self.iterations:
+                t_step = time.perf_counter()
+                loss = self.optimizer_step(
+                    batch_indices=batch_indices,
+                    iteration=iteration,
+                )
+                jax.block_until_ready(loss)
+                step_time += time.perf_counter() - t_step
+
+            elapsed = time.perf_counter() - t_start
+            if warm:
+                warm = False
+            else:
+                win_time += step_time
+                win_n += 1
 
             # ----------------------------------------------------
             # 4. Time limit
@@ -1225,19 +1373,19 @@ class Trainer:
                     print()
                     print(section("Stopping · time limit reached"))
                     print(kv_block([
-                        ("epoch", epoch),
+                        ("iteration", iteration),
                         ("elapsed", f"{elapsed / 60.0:.2f} min"),
                     ]))
                     print(rule())
                     print()
 
-                self.history["stopped_epoch"] = epoch
+                self.history["stopped_iteration"] = iteration
                 self.history["stop_reason"] = "time_limit"
                 self.history["total_training_time"] = elapsed
                 self.history["total_training_time_minutes"] = elapsed / 60.0
 
-                np.save(self.metrics_path, self.history, allow_pickle=True)
-                self.save_checkpoint(epoch=epoch)
+                self.write_metrics()
+                self.save_checkpoint(iteration=iteration, final=True)
 
                 break
 
@@ -1246,26 +1394,24 @@ class Trainer:
         self.history["total_training_time"] = total_time
         self.history["total_training_time_minutes"] = total_time / 60.0
 
-        np.save(self.metrics_path, self.history, allow_pickle=True)
+        self.write_metrics()
 
-        final_epoch = (
-            self.history["epoch"][-1]
-            if len(self.history["epoch"]) > 0
+        final_iteration = (
+            self.history["iteration"][-1]
+            if len(self.history["iteration"]) > 0
             else None
         )
 
-        # Final "<run_name>_checkpoint.pkl" save (the epoch-numbered file
-        # for this same epoch was already written inside the loop above).
-        self.save_checkpoint(epoch=final_epoch, primary=True)
+        # Final checkpoint (rewritten with the total training time in its history).
+        self.save_checkpoint(iteration=final_iteration, final=True)
 
         if self.verbosity >= 1:
             print()
-            print(section(f"Finished · {self.problem_name}"))
+            print(section("Finished"))
             print(kv_block([
                 ("total time", f"{total_time / 60.0:.2f} min"),
-                ("final epoch", final_epoch),
-                ("metrics file", self.metrics_path),
-                ("checkpoint", self.checkpoint_path),
+                ("final iteration", final_iteration),
+                ("saved in", self.output_dir),
             ]))
             print(rule())
             print()

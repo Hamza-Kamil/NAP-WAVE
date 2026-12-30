@@ -1,6 +1,12 @@
 """
 Free-space Green's function g0 (outgoing Hankel H_0^(2) in 2D,
 exp(-i k0 r)/(4 pi r) in 3D) and the FFT-accelerated Green integral operator.
+
+Quadrature of the Green integral: the truncated-kernel method (Vico, Greengard &
+Ferrando, J. Comput. Phys. 323 (2016) 191-203): g0 is truncated beyond the grid
+diameter, its Fourier transform is used in closed form, and the convolution is
+done by FFT on a padded grid. Spectrally accurate for smooth contrasts (the
+midpoint rule of v0.0.1, with its h^2 error, was removed).
 """
 
 import numpy as np, scipy.special as sp, jax.numpy as jnp
@@ -18,12 +24,19 @@ def compute_u0(
     omega,
     factor=1.0,
     real_dtype=jnp.float32,
+    cell=None,
 ):
     """
     Background free-space Helmholtz field U0, dispatched on dim = len(source):
         2D: U0(x) = factor * (i/4) H_0^{(2)}(k0 |x - xs|).
         3D: U0(x) = factor * exp(-i k0 |x - xs|) / (4 pi |x - xs|).
     coords: [N, dim], source: [dim]. Returns [N, 2] = [Re(U0), Im(U0)].
+
+    cell = (spacing per coordinate, in the order of the coords columns): the coords are Green-integral quadrature
+    nodes, each standing for its cell. At the node whose cell contains the source (|x - xs| < spacing / 2 in every
+    direction) the point value is replaced by the average of U0 over that cell (midpoint sub-grid): U0 is singular at
+    the source, so the point value there depends on how close the source is to the node (unbounded on a node) and
+    spoils the right-hand side K[U0]. Elsewhere the point value is kept. cell=None: point values (r clipped at 1e-9).
     """
 
     coords_np = np.asarray(coords)
@@ -35,12 +48,24 @@ def compute_u0(
     r_safe = np.maximum(r, 1e-9)
     k0 = omega / v0
 
-    if dim == 2:
-        U0_np = factor * (1j / 4.0) * sp.hankel2(0, k0 * r_safe)
-    elif dim == 3:
-        U0_np = factor * np.exp(-1j * k0 * r_safe) / (4.0 * np.pi * r_safe)
-    else:
+    def field(rr):
+        if dim == 2:
+            return factor * (1j / 4.0) * sp.hankel2(0, k0 * rr)
+        return factor * np.exp(-1j * k0 * rr) / (4.0 * np.pi * rr)
+
+    if dim not in (2, 3):
         raise ValueError(f"compute_u0 supports source dim 2 or 3, got {dim}.")
+    U0_np = field(r_safe)
+
+    if cell is not None:
+        h = np.asarray(cell, dtype=np.float64)[:dim]
+        n_sub = 64 if dim == 2 else 16                      # 64^2 / 16^3 midpoints per cell
+        t = (np.arange(n_sub) + 0.5) / n_sub - 0.5
+        sub = np.stack(np.meshgrid(*[t * hi for hi in h], indexing="ij"), -1).reshape(-1, dim)
+        own = np.all(np.abs(diff) < 0.5 * h[None, :], axis=1)
+        for i in np.nonzero(own)[0]:                         # one node (a few if the source is on a cell edge)
+            rr = np.maximum(np.linalg.norm(diff[i][None, :] + sub, axis=1), 1e-12)
+            U0_np[i, 0] = np.mean(field(rr))
 
     U0 = np.concatenate(
         [
@@ -54,41 +79,6 @@ def compute_u0(
 
 
 
-def compute_G0_regularized(dx, dz, k0, dy=None):
-    """
-    Regularized self-interaction value g0(0), dispatched on dim:
-        2D (dy=None): circular equivalent-area approximation for the
-            singular self-term of cell (dx, dz).
-        3D (dy given): equivalent-volume-ball average for cell (dx, dy, dz).
-    """
-
-    if dy is None:
-        h = np.sqrt(dx * dz / np.pi)
-        log_singular_average = np.log(h) - 0.5
-
-        real_part = (
-            (1.0 / (2.0 * np.pi))
-            * (
-                log_singular_average
-                + np.log(k0 / 2.0)
-                + np.euler_gamma
-            )
-        )
-
-        return real_part + 1j / 4.0
-
-    V = dx * dy * dz
-    a_eq = (3.0 * V / (4.0 * np.pi)) ** (1.0 / 3.0)
-    real_part = 3.0 / (8.0 * np.pi * a_eq)
-    imag_part = -k0 / (4.0 * np.pi)
-    return complex(real_part, imag_part)
-
-
-def green_3d_background_fn(k0):
-    """Vectorized outgoing 3D free-space Green's function g0(R) = exp(-i k0 R)/(4 pi R)."""
-    def _fn(R):
-        return np.exp(-1j * k0 * R) / (4.0 * np.pi * R)
-    return _fn
 # ============================================================
 # Green kernel FFT
 # ============================================================
@@ -103,34 +93,15 @@ def build_green_kernel_fft_2d(
     complex_dtype=jnp.complex64,
 ):
     """
-    FFT of the 2D free-space Green kernel on a padded grid.
+    FFT of the 2D free-space Green kernel (truncated-kernel quadrature) on its padded grid.
     """
-
-    Nz, Nx = choose_pad_shape((nz, nx))
-
-    z_k = (np.arange(-Nz // 2, Nz - Nz // 2)) * dz
-    x_k = (np.arange(-Nx // 2, Nx - Nx // 2)) * dx
-
-    Z_k, X_k = np.meshgrid(z_k, x_k, indexing="ij")
-    R_k = np.sqrt(X_k**2 + Z_k**2)
-
-    G0_np = (1j / 4.0) * sp.hankel2(
-        0,
-        k0 * np.maximum(R_k, 1e-12),
+    G0_fft, _ = build_truncated_kernel_fft(
+        grid_shape=(nz, nx),
+        spacing=(dz, dx),
+        kernel_ft=lambda s, radius: truncated_kernel_ft_2d(s, k0, radius),
+        complex_dtype=complex_dtype,
     )
-
-    G_00 = compute_G0_regularized(
-        dx=dx,
-        dz=dz,
-        k0=k0,
-    )
-    G0_np[R_k == 0.0] = G_00
-
-    G0_kernel = jnp.asarray(G0_np, dtype=complex_dtype)
-    G0_kernel_shift = jnp.fft.ifftshift(G0_kernel)
-    G0_kernel_fft = jnp.fft.fft2(G0_kernel_shift)
-
-    return G0_kernel_fft
+    return G0_fft
 
 
 # ============================================================
@@ -177,11 +148,6 @@ def green_apply_2d(
 # N-D GENERIC Green-integral machinery (2D and 3D)
 # ============================================================================
 
-def choose_pad_shape(grid_shape):
-    """One next_fast_len(2n-1) per axis."""
-    return tuple(next_fast_len(2 * n - 1) for n in grid_shape)
-
-
 def to_complex_grid(U_ri, grid_shape):
     """U_ri [N,2] (real, imag) -> complex array reshaped to grid_shape
     (any number of axes)."""
@@ -222,34 +188,93 @@ def pad_complex_batch(f, padded_shape, orig_shape):
     return f_pad, tuple(starts)
 
 
-def build_green_kernel_fft(
-    grid_shape,
-    spacing,
-    background_fn,
-    self_term_value,
-    real_dtype=jnp.float64,
-    complex_dtype=jnp.complex128,
-):
+def build_green_kernel_fft(grid_shape, spacing, kernel_ft, real_dtype=jnp.float64, complex_dtype=jnp.complex128):
     """
-    Generic N-D free-space Green kernel FFT builder.
+    Generic N-D free-space Green kernel FFT (truncated-kernel quadrature): kernel_ft(s, radius) is the closed-form
+    transform of the truncated kernel (truncated_kernel_ft_2d / _3d). Returns (G0_kernel_fft, padded_shape).
     """
-    padded_shape = choose_pad_shape(grid_shape)
+    return build_truncated_kernel_fft(grid_shape, spacing, kernel_ft, complex_dtype=complex_dtype)
 
-    axes_lin = [
-        (np.arange(-(Ni // 2), Ni - Ni // 2)) * d
-        for Ni, d in zip(padded_shape, spacing)
-    ]
-    mesh = np.meshgrid(*axes_lin, indexing="ij")
-    R = np.sqrt(sum(m ** 2 for m in mesh))
 
-    G0_np = np.asarray(background_fn(np.maximum(R, 1e-12)), dtype=np.complex128)
-    G0_np[R == 0.0] = self_term_value
+# ============================================================================
+# Truncated-kernel quadrature (2D and 3D)
+# ============================================================================
 
-    G0_kernel = jnp.asarray(G0_np, dtype=complex_dtype)
-    G0_kernel_shift = jnp.fft.ifftshift(G0_kernel)
-    G0_kernel_fft = jnp.fft.fftn(G0_kernel_shift)
+def truncated_kernel_pad_shape(grid_shape, spacing):
+    """
+    Padded grid of the truncated kernel: on every axis the period is at least
+    the grid extent plus the truncation radius (1.01 x grid diameter), so the
+    periodic FFT convolution equals the free-space one on the grid.
+    Returns (padded_shape, radius).
+    """
+    extents = [(n - 1) * d for n, d in zip(grid_shape, spacing)]
+    radius = 1.01 * float(np.sqrt(sum(e ** 2 for e in extents)))
+    padded_shape = tuple(
+        next_fast_len(max(2 * n - 1, int(np.ceil((e + radius) / d)) + 2))
+        for n, d, e in zip(grid_shape, spacing, extents)
+    )
+    return padded_shape, radius
 
-    return G0_kernel_fft, padded_shape
+
+def truncated_kernel_ft_2d(s, k0, radius):
+    """
+    Fourier transform of g0 = (i/4) H_0^(2)(k0 r) truncated to r < radius, at
+    radial frequency s (closed form). The singularity at s = k0 is removable;
+    points within 1e-3 / radius of it are averaged from both sides.
+    """
+    def ft(q):
+        num = (
+            1.0
+            - 0.5j * np.pi * radius * q * sp.j1(radius * q) * sp.hankel2(0, k0 * radius)
+            + 0.5j * np.pi * radius * k0 * sp.j0(radius * q) * sp.hankel2(1, k0 * radius)
+        )
+        return -num / (q ** 2 - k0 ** 2)
+
+    s = np.asarray(s, dtype=np.float64)
+    near = np.abs(s - k0) * radius < 1e-3
+    out = ft(np.where(near, k0 + 2e-3 / radius, s))
+    if np.any(near):
+        d = 2e-3 / radius
+        out[near] = 0.5 * (ft(s[near] + d) + ft(s[near] - d))
+    return out
+
+
+def truncated_kernel_ft_3d(s, k0, radius):
+    """
+    Fourier transform of g0 = exp(-i k0 r) / (4 pi r) truncated to r < radius,
+    at radial frequency s (closed form, stable at s = 0 and s = k0).
+    """
+    s = np.asarray(s, dtype=np.float64)
+
+    def phi(a):
+        # (exp(i a R) - 1) / a, with its series for small a R.
+        small = np.abs(a * radius) < 1e-6
+        safe_a = np.where(small, 1.0, a)
+        return np.where(
+            small,
+            1j * radius * (1.0 + 0.5j * a * radius),
+            (np.exp(1j * a * radius) - 1.0) / safe_a,
+        )
+
+    I = -0.5 * (phi(s - k0) - phi(-(s + k0)))
+    F0 = (np.exp(-1j * k0 * radius) * (1.0 + 1j * k0 * radius) - 1.0) / k0 ** 2
+    return np.where(s == 0.0, F0, I / np.where(s == 0.0, 1.0, s))
+
+
+def build_truncated_kernel_fft(grid_shape, spacing, kernel_ft, complex_dtype=jnp.complex128):
+    """
+    FFT kernel of the truncated-kernel quadrature on its padded grid: the
+    closed-form transform sampled at the FFT frequencies, divided by the cell
+    size (the contrast weights GI_scale_c already contain it).
+    Returns (G0_kernel_fft, padded_shape).
+    """
+    padded_shape, radius = truncated_kernel_pad_shape(grid_shape, spacing)
+    freqs = [2.0 * np.pi * np.fft.fftfreq(N, d) for N, d in zip(padded_shape, spacing)]
+    mesh = np.meshgrid(*freqs, indexing="ij")
+    s = np.sqrt(sum(m ** 2 for m in mesh))
+    cell = float(np.prod(spacing))
+    K = np.asarray(kernel_ft(s, radius), dtype=np.complex128) / cell
+    return jnp.asarray(K, dtype=complex_dtype), padded_shape
 
 
 def green_apply(U0, Us, GI_scale_c, G0_kernel_fft, grid_shape, w_damp=None):
@@ -338,7 +363,6 @@ def green_apply_batch(
     Uhat = U_pad[slices]
 
     return Uhat.reshape(Us_batch_c.shape[0], -1)
-
 
 
 

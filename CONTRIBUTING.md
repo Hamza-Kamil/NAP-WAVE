@@ -72,6 +72,12 @@ helps prioritize what to document or fix next.
   currently hand-tuned per example config; a small utility to suggest a
   schedule from `arch.depth` and a target iteration budget would reduce
   trial and error for new problems.
+- **Sharp contrasts and elongated domains**: the truncated-kernel quadrature
+  (`training.quadrature = "truncated_kernel"`, v2.0.0) is spectrally accurate
+  for smooth contrasts; its accuracy across sharp interfaces could be
+  improved by cell-averaged contrasts or local high-order corrections
+  (Bruno & Hyde), and its padding on long, thin domains by the anisotropic
+  truncated-kernel method (Greengard, Jiang & Zhang).
 - **More architectures**: `archs.py` currently implements one plane-wave
   basis network (`PlaneWaveBasisNet`); alternative trunk architectures could
   be added behind the same `build_architecture` entry point.

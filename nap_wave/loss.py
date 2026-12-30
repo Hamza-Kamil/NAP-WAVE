@@ -5,6 +5,9 @@ trunk-parameter optimizer/LR schedule used to minimize it.
 
 import optax, jax.numpy as jnp
 
+from .precond import apply_filter_cols
+from .lippmann_schwinger import green_apply_batch
+
 
 # ============================================================
 # Green integral loss
@@ -14,8 +17,15 @@ class GreenIntegralLoss:
     """
     Empirical Green-integral loss:
 
-        J = || B_theta c - f ||_2^2 / N_q .
+        J = || B_theta c - f ||_2^2 / N_q ,
+
+    or, with the spectral filter W (training.use_precond = True),
+
+        J = || F^-1[ W F[B_theta c - f] ] ||_2^2 / N_q .
     """
+
+    def __init__(self, precond_W=None):
+        self.precond_W = precond_W
 
     def __call__(
         self,
@@ -23,7 +33,7 @@ class GreenIntegralLoss:
         model_vars,
         state,
         batch_indices=None,
-        epoch=0,
+        iteration=0,
         aux_state=None,
     ):
         # u_sc(x) = sum_j c_j varphi_j(x; theta^n) on the GI grid.
@@ -31,6 +41,7 @@ class GreenIntegralLoss:
 
         # Reshape [N_gi, 1] complex to the GI grid.
         grid_shape = state.grid_shape or (state.nz_gi, state.nx_gi)
+
         Us_c = u_sc.reshape(grid_shape)
 
         # G[u_sc] via FFT with the precomputed kernel F[g_0]
@@ -42,6 +53,9 @@ class GreenIntegralLoss:
         # Lippmann-Schwinger residual = B c - f.
         diff_c = u_sc - Uhat_c
 
+        if self.precond_W is not None:
+            diff_c = apply_filter_cols(diff_c, self.precond_W, grid_shape)
+
         loss = jnp.mean(jnp.abs(diff_c) ** 2)
 
         return loss, aux_state
@@ -51,27 +65,40 @@ class GreenIntegralLoss:
 # Loss factory
 # ============================================================
 
-def build_loss(config=None, custom_loss_fn=None):
+def build_loss(config=None, custom_loss_fn=None, precond_W=None):
     """
     The model is trained with the Green-integral (Lippmann-Schwinger)
+    residual, optionally weighted by the spectral filter precond_W.
     """
-    return GreenIntegralLoss()
+    return GreenIntegralLoss(precond_W=precond_W)
 
 
 # ============================================================
 # Main optimizer builder
 # ============================================================
 
+TRUNK_OPTIMIZERS = ("adam", "soap")
+
+
 def build_optimizer(
     trunk_optimizer: str = "adam",
     lr: float = 1e-3,
+    soap_precond_every: int = 10,
     **kwargs,
 ):
     """
-    Adam optimizer factory.
+    Trunk-optimizer factory: "adam" (default) or "soap" (SOAP, see soap.py).
+    `lr` may be a float or an Optax schedule.
     """
 
-    return "optax", optax.adam(lr)
+    if trunk_optimizer == "adam":
+        return "optax", optax.adam(lr)
+    if trunk_optimizer == "soap":
+        from .soap import soap
+        return "optax", soap(lr, precond_every=int(soap_precond_every))
+    raise ValueError(
+        f"Unknown trunk_optimizer {trunk_optimizer!r}; use one of {TRUNK_OPTIMIZERS}."
+    )
 
 
 # ============================================================
