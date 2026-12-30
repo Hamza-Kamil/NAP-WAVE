@@ -49,7 +49,7 @@ def test_short_training_run_completes_without_nan(tmp_path):
     cfg.problem.base_path = str(tmp_path)
     cfg.problem.verbosity = 0
     # Small Green-integral grid -> fast FFT-based assembly.
-    cfg.problem.ppw = 2.0       # 40 x 32 GI grid
+    cfg.problem.ppw_x = cfg.problem.ppw_z = 2.0   # 40 x 32 GI grid
 
     # Fixed depth-1 network (adaptive growth is exercised separately by the
     # full examples; this test is about the training loop wiring, not
@@ -83,7 +83,7 @@ def test_results_layout_matches_operator(tmp_path):
     cfg = _load_example_config()
     cfg.problem.base_path = str(tmp_path)
     cfg.problem.verbosity = 0
-    cfg.problem.ppw = 2.0       # 40 x 32 GI grid
+    cfg.problem.ppw_x = cfg.problem.ppw_z = 2.0   # 40 x 32 GI grid
     cfg.arch.depth, cfg.arch.num_basis_functions = 1, 4
     cfg.training.stage_iterations = [3]
     cfg.training.print_every = 1

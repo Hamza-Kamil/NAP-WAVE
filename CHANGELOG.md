@@ -55,6 +55,10 @@ default.
   discrete solution in both cases. Every example's `config.py` lists the training options with their defaults:
   `training.use_precond`, `training.precond_B`, `optimizer.trunk_optimizer` (`"adam"`, `"soap"`) and
   `optimizer.soap_precond_every`.
+- **Points per wavelength on every axis.** `problem.ppw_x` / `ppw_z` in 2D, and `ppw_x` / `ppw_y` / `ppw_z` in 3D,
+  set the Green-integral grid one direction at a time, while `problem.ppw` still sets every axis at once. The 3D example
+  now takes its grid from the points per wavelength as the 2D ones do, where `gi_nx` / `gi_ny` / `gi_nz` stay accepted,
+  hence the same config follows the frequency in 3D as well. Every example ships in the per-direction form.
 - **`problem.ppw`** (2D): points per background wavelength, the same in x and z as in NAP-WAVE-Operator, which fixes
   the GI grid, `gi_nx = ceil(L_x ppw / wavelength) + 2 x_damp` (same in z); `ppw_x` / `ppw_z` give different values per
   direction, and `gi_nx` / `gi_nz` are still accepted. The 3D example keeps `gi_nx/ny/nz`.

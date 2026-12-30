@@ -18,10 +18,11 @@ def get_config():
     problem.source = (0.0, 0.0, 0.0)  # (sx, sy, sz) km, domain center
     problem.domain = (-1.0, 1.0, -1.0, 1.0, -1.0, 1.0)  # (x0,x1,y0,y1,z0,z1) km
 
-    # Green-integral grid 
-    problem.gi_nx = 60
-    problem.gi_ny = 60
-    problem.gi_nz = 60
+    # Green-integral grid: points per background wavelength (v0 / frequency) along each axis.
+    # 7.5 on every axis reproduces the 60 x 60 x 60 grid used so far.
+    problem.ppw_x = 7.5
+    problem.ppw_y = 7.5
+    problem.ppw_z = 7.5
     problem.gi_damp = (20, 20, 20)  # (z_damp, y_damp, x_damp)
 
     problem.precision = "float64"

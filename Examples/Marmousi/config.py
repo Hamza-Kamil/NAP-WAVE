@@ -13,7 +13,8 @@ def get_config():
     problem.v0 = 1.5  # background velocity
     problem.source = (1.5133534669876099, 0.041681427508592606)  # (sx, sz)
     problem.domain = (0.0, 3.0, 0.0, 2.0)  # (x_min, x_max, z_min, z_max)
-    problem.ppw = 12.0  # GI grid: points per background wavelength (v0 / frequency), same in x and z
+    problem.ppw_x = 12.0  # GI grid: points per background wavelength (v0 / frequency) along x
+    problem.ppw_z = 12.0  # GI grid: points per background wavelength (v0 / frequency) along z
     problem.gi_damp = (10, 10)
 
 

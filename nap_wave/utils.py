@@ -130,31 +130,62 @@ def _is_set(problem_cfg, key):
     return problem_cfg.get(key, None) not in (None, "")
 
 
-def ppw_xz(problem_cfg):
-    """(ppw_x, ppw_z) of a 2D problem: problem.ppw in both directions (as in NAP-WAVE-Operator; square cells
-    up to rounding), or problem.ppw_x / ppw_z; None when the grid is given by gi_nx / gi_nz."""
+def problem_ndim(problem_cfg):
+    """2 or 3, from the length of problem.domain (4 values in 2D, 6 in 3D)."""
+    domain = problem_cfg.get("domain", None)
+    return 3 if domain is not None and len(domain) == 6 else 2
+
+
+def ppw_axis_keys(ndim):
+    """The per-direction points-per-wavelength keys of a problem of this dimension."""
+    return ("ppw_x", "ppw_z") if ndim == 2 else ("ppw_x", "ppw_y", "ppw_z")
+
+
+def ppw_axes(problem_cfg):
+    """Points per background wavelength v0 / frequency along each axis, (ppw_x, ppw_z) in 2D and
+    (ppw_x, ppw_y, ppw_z) in 3D. problem.ppw sets the same value on every axis (square cells up
+    to rounding, as in NAP-WAVE-Operator), while problem.ppw_x / ppw_y / ppw_z set them per
+    direction. None when the grid is given by gi_nx / gi_ny / gi_nz instead."""
+    ndim = problem_ndim(problem_cfg)
     if _is_set(problem_cfg, "ppw"):
-        return float(problem_cfg["ppw"]), float(problem_cfg["ppw"])
-    if _is_set(problem_cfg, "ppw_x") and _is_set(problem_cfg, "ppw_z"):
-        return float(problem_cfg["ppw_x"]), float(problem_cfg["ppw_z"])
+        return tuple([float(problem_cfg["ppw"])] * ndim)
+    keys = ppw_axis_keys(ndim)
+    if all(_is_set(problem_cfg, k) for k in keys):
+        return tuple(float(problem_cfg[k]) for k in keys)
     return None
 
 
+def ppw_xz(problem_cfg):
+    """(ppw_x, ppw_z) of a 2D problem. The two-dimensional case of ppw_axes."""
+    axes = ppw_axes(problem_cfg)
+    return axes if axes is not None and len(axes) == 2 else None
+
+
 def uses_ppw(problem_cfg):
-    """True when the 2D GI grid is set by points per wavelength (problem.ppw, or ppw_x / ppw_z)."""
-    return ppw_xz(problem_cfg) is not None
+    """True when the GI grid is set by points per wavelength (problem.ppw, or ppw_x / ppw_y / ppw_z)."""
+    return ppw_axes(problem_cfg) is not None
 
 
 def resolve_gi_grid(problem_cfg):
-    """(gi_nx, gi_nz) of a 2D problem: from the points per background wavelength v0 / frequency
-    (problem.ppw, or ppw_x / ppw_z) when set, else problem.gi_nx / gi_nz."""
-    if uses_ppw(problem_cfg):
-        from .geometry import gi_resolution_for_ppw_xz
-        px, pz = ppw_xz(problem_cfg)
-        return gi_resolution_for_ppw_xz(
-            [float(v) for v in problem_cfg["domain"]], float(problem_cfg["v0"]),
-            float(problem_cfg["frequency"]), px, pz,
-            tuple(int(x) for x in problem_cfg.get("gi_damp", (10, 10))),
+    """Green-integral grid sizes, (gi_nx, gi_nz) in 2D and (gi_nx, gi_ny, gi_nz) in 3D: from the
+    points per background wavelength v0 / frequency (problem.ppw, or ppw_x / ppw_y / ppw_z) when
+    set, else problem.gi_nx / gi_ny / gi_nz."""
+    ndim = problem_ndim(problem_cfg)
+    axes = ppw_axes(problem_cfg)
+    if axes is not None:
+        from .geometry import gi_resolution_for_ppw_axes
+        default_damp = (10, 10) if ndim == 2 else (20, 20, 20)
+        v0 = problem_cfg.get("v0", problem_cfg.get("c0"))
+        return gi_resolution_for_ppw_axes(
+            [float(v) for v in problem_cfg["domain"]], float(v0),
+            float(problem_cfg["frequency"]), axes,
+            tuple(int(x) for x in problem_cfg.get("gi_damp", default_damp)),
+        )
+    if ndim == 3:
+        return (
+            int(problem_cfg["gi_nx"]),
+            int(problem_cfg["gi_ny"]),
+            int(problem_cfg["gi_nz"]),
         )
     return int(problem_cfg["gi_nx"]), int(problem_cfg["gi_nz"])
 
@@ -181,7 +212,7 @@ def make_run_name(config):
     if _is_set(problem_cfg, "ppw"):
         grid_tag = f"ppw{float(problem_cfg['ppw']):g}"
     elif uses_ppw(problem_cfg):
-        grid_tag = f"ppw{float(problem_cfg['ppw_x']):g}x{float(problem_cfg['ppw_z']):g}"
+        grid_tag = "ppw" + "x".join(f"{p:g}" for p in ppw_axes(problem_cfg))
     else:
         grid = [problem_cfg.get("gi_nx"), problem_cfg.get("gi_ny"), problem_cfg.get("gi_nz")]
         grid_tag = "gi" + "x".join(str(int(n)) for n in grid if n not in (None, ""))
@@ -550,31 +581,38 @@ def validate_config(config):
     check_str(problem_cfg, "problem", "velocity_model", non_empty=True)
     check_str(problem_cfg, "problem", "base_path", non_empty=True)
 
-    if ndim == 3:
-        check_int(problem_cfg, "problem", "gi_nx", required=True, positive=True)
-        check_int(problem_cfg, "problem", "gi_ny", required=True, positive=True)
-        check_int(problem_cfg, "problem", "gi_nz", required=True, positive=True)
-        check_int(problem_cfg, "problem", "w_damp", nonneg=True)
-        check_sequence_of_numbers(problem_cfg, "problem", "gi_damp", length=3, nonneg=True)
+    # GI grid: points per wavelength (ppw, or one value per direction), or the node counts.
+    # 2D uses ppw_x / ppw_z and gi_nx / gi_nz, 3D adds ppw_y and gi_ny.
+    axis_keys = ppw_axis_keys(ndim)
+    node_keys = ("gi_nx", "gi_nz") if ndim == 2 else ("gi_nx", "gi_ny", "gi_nz")
+    directions = "x and in z" if ndim == 2 else "x, in y and in z"
+
+    ppw = check_number(problem_cfg, "problem", "ppw", positive=True, allow_none=True)
+    per_axis = {
+        key: check_number(problem_cfg, "problem", key, positive=True, allow_none=True)
+        for key in axis_keys
+    }
+    if ppw is not None and any(v is not None for v in per_axis.values()):
+        err(
+            "problem.ppw",
+            f"sets every direction; remove {' / '.join(axis_keys)}, or remove ppw.",
+        )
+    n_set = sum(v is not None for v in per_axis.values())
+    if 0 < n_set < len(axis_keys):
+        err(
+            "problem." + "/".join(axis_keys),
+            f"set all of them (points per wavelength in {directions}), or none of them.",
+        )
+    if ppw is not None or n_set == len(axis_keys):
+        for key in node_keys:
+            if problem_cfg.get(key, None) not in (None, ""):
+                err(f"problem.{key}", "is set by the points per wavelength; remove it, or remove ppw.")
     else:
-        # GI grid: points per wavelength (ppw, or ppw_x and ppw_z), or the node counts (gi_nx, gi_nz).
-        ppw = check_number(problem_cfg, "problem", "ppw", positive=True, allow_none=True)
-        ppw_x = check_number(problem_cfg, "problem", "ppw_x", positive=True, allow_none=True)
-        ppw_z = check_number(problem_cfg, "problem", "ppw_z", positive=True, allow_none=True)
-        if ppw is not None and (ppw_x is not None or ppw_z is not None):
-            err("problem.ppw", "sets both directions; remove ppw_x / ppw_z, or remove ppw.")
-        if ppw is not None:
-            ppw_x = ppw_z = ppw
-        if (ppw_x is None) != (ppw_z is None):
-            err("problem.ppw_x/ppw_z", "set both (points per wavelength in x and in z), or neither.")
-        elif ppw_x is not None:
-            for key in ("gi_nx", "gi_nz"):
-                if problem_cfg.get(key, None) not in (None, ""):
-                    err(f"problem.{key}", "is set by the points per wavelength; remove it, or remove ppw.")
-        else:
-            check_int(problem_cfg, "problem", "gi_nx", required=True, positive=True)
-            check_int(problem_cfg, "problem", "gi_nz", required=True, positive=True)
-        check_sequence_of_numbers(problem_cfg, "problem", "gi_damp", length=2, nonneg=True)
+        for key in node_keys:
+            check_int(problem_cfg, "problem", key, required=True, positive=True)
+    if ndim == 3:
+        check_int(problem_cfg, "problem", "w_damp", nonneg=True)
+    check_sequence_of_numbers(problem_cfg, "problem", "gi_damp", length=ndim, nonneg=True)
 
     k_low = check_number(problem_cfg, "problem", "k_low_quantile", nonneg=True, max_value=1.0)
     k_high = check_number(problem_cfg, "problem", "k_high_quantile", nonneg=True, max_value=1.0)

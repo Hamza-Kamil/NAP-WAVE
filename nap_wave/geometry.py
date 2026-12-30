@@ -119,18 +119,47 @@ def velocity_on_grid(x, z, v, geom):
     return interp(np.stack([Z.ravel(), X.ravel()], axis=1)).reshape(geom.nz, geom.nx)
 
 
-def gi_resolution_for_ppw_xz(extent, v0, frequency, ppw_x, ppw_z, w_damp):
-    """(gi_nx, gi_nz) giving ppw_x / ppw_z points per background wavelength v0 / frequency in x / z:
-    n_inner = ceil(length * ppw / wavelength) interior nodes per axis, plus the two damping borders."""
-    if frequency <= 0 or ppw_x <= 0 or ppw_z <= 0:
-        raise ValueError("frequency, ppw_x and ppw_z must be > 0.")
+def gi_resolution_for_ppw_axes(extent, v0, frequency, ppw_per_axis, w_damp):
+    """Green-integral grid sizes from the points per background wavelength v0 / frequency,
+    one value per axis: (gi_nx, gi_nz) in 2D and (gi_nx, gi_ny, gi_nz) in 3D, where
+    n_inner = ceil(length * ppw / wavelength) interior nodes per axis plus the two damping
+    borders of that axis.
+
+    `extent` is (x0, x1, z0, z1) in 2D and (x0, x1, y0, y1, z0, z1) in 3D, `ppw_per_axis`
+    holds the points per wavelength in the axis order x, z or x, y, z, and `w_damp` is the
+    damping border in the config order (z, x) in 2D and (z, y, x) in 3D.
+    """
+    ppw_per_axis = [float(p) for p in ppw_per_axis]
+    if frequency <= 0:
+        raise ValueError("frequency must be > 0.")
+    if any(p <= 0 for p in ppw_per_axis):
+        raise ValueError("every points-per-wavelength value must be > 0.")
+    extent = [float(v) for v in extent]
+    if len(extent) not in (4, 6):
+        raise ValueError(
+            f"extent must hold 4 values (2D) or 6 values (3D), got {len(extent)}."
+        )
+    ndim = len(extent) // 2
+    if len(ppw_per_axis) != ndim:
+        raise ValueError(
+            f"a {ndim}D extent needs {ndim} points-per-wavelength values, "
+            f"got {len(ppw_per_axis)}."
+        )
     wavelength = float(v0) / float(frequency)
-    z_damp, x_damp = int(w_damp[0]), int(w_damp[1])
-    x_min, x_max, z_min, z_max = [float(v) for v in extent]
+    lengths = [extent[2 * a + 1] - extent[2 * a] for a in range(ndim)]
+    # w_damp is given innermost axis first, (z, x) in 2D and (z, y, x) in 3D, hence reversed
+    damp = [int(v) for v in reversed([int(v) for v in w_damp])]
     # 1e-9: a ppw that gives an integer node count up to round-off keeps that count
-    nx_inner = max(2, int(np.ceil((x_max - x_min) * float(ppw_x) / wavelength - 1e-9)))
-    nz_inner = max(2, int(np.ceil((z_max - z_min) * float(ppw_z) / wavelength - 1e-9)))
-    return nx_inner + 2 * x_damp, nz_inner + 2 * z_damp
+    return tuple(
+        max(2, int(np.ceil(lengths[a] * ppw_per_axis[a] / wavelength - 1e-9))) + 2 * damp[a]
+        for a in range(ndim)
+    )
+
+
+def gi_resolution_for_ppw_xz(extent, v0, frequency, ppw_x, ppw_z, w_damp):
+    """(gi_nx, gi_nz) giving ppw_x / ppw_z points per background wavelength v0 / frequency in
+    x / z. The two-dimensional case of gi_resolution_for_ppw_axes."""
+    return gi_resolution_for_ppw_axes(extent, v0, frequency, (ppw_x, ppw_z), w_damp)
 
 
 def gi_resolution_for_target_ppw(extent, v0, frequency, ppw, w_damp):

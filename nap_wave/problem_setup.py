@@ -553,11 +553,10 @@ def build_gi_problem_3d(config):
 
     extent = tuple(float(v) for v in problem_cfg["domain"])
 
-    # GI grid resolution: gi_nx/gi_ny/gi_nz (presence already checked by
-    # validate_config above).
-    nx_gi = int(problem_cfg["gi_nx"])
-    ny_gi = int(problem_cfg["gi_ny"])
-    nz_gi = int(problem_cfg["gi_nz"])
+    # GI grid resolution: from the points per background wavelength (problem.ppw, or
+    # ppw_x / ppw_y / ppw_z) when set, else gi_nx / gi_ny / gi_nz (presence already
+    # checked by validate_config above).
+    nx_gi, ny_gi, nz_gi = (int(n) for n in resolve_gi_grid(problem_cfg))
 
     if problem_cfg.get("gi_damp") is not None:
         z_damp, y_damp, x_damp = (int(v) for v in problem_cfg["gi_damp"])
@@ -570,7 +569,7 @@ def build_gi_problem_3d(config):
     nz_inner = nz_gi - 2 * z_damp
     if nx_inner <= 0 or ny_inner <= 0 or nz_inner <= 0:
         raise ValueError(
-            f"problem.gi_nx/gi_ny/gi_nz=({nx_gi},{ny_gi},{nz_gi}) too small "
+            f"the Green-integral grid ({nx_gi},{ny_gi},{nz_gi}) is too small "
             f"for problem.gi_damp=({z_damp},{y_damp},{x_damp}) on each side."
         )
 

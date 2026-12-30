@@ -14,7 +14,9 @@ def get_config():
     problem.source = (0.3, 0.1)  # (sx, sz)
     problem.domain = (0.0, 3.0, 0.0, 2.0)  # (x_min, x_max, z_min, z_max)
 
-    problem.ppw = 12.0  # GI grid: points per background wavelength (v0 / frequency), same in x and z
+    problem.ppw_x = 27.0  # GI grid: points per background wavelength (v0 / frequency) along x
+    problem.ppw_z = 28.0  # GI grid: points per background wavelength (v0 / frequency) along z
+    # 27 / 28 reproduce the 340 x 240 quadrature grid of the paper.
     problem.gi_damp = (8, 8)  # (z_damp, x_damp)
 
     problem.precision = "float64"

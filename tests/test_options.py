@@ -46,7 +46,7 @@ def _tiny_run(tmp_path, **options):
     cfg = _load_example_config()
     cfg.problem.base_path = str(tmp_path)
     cfg.problem.verbosity = 0
-    cfg.problem.ppw = 2.0       # 40 x 32 GI grid
+    cfg.problem.ppw_x = cfg.problem.ppw_z = 2.0   # 40 x 32 GI grid
     cfg.arch.depth = 1
     cfg.arch.num_basis_functions = 4   # width 8
     cfg.training.stage_iterations = [3]
@@ -143,10 +143,11 @@ def test_midpoint_quadrature_was_removed():
 def test_ppw_sets_the_gi_grid(tmp_path):
     from nap_wave.utils import resolve_gi_grid
     cfg = _load_example_config()
-    assert resolve_gi_grid(cfg.problem) == (352, 240)          # Fluid cylinder: ppw = 28
+    # Fluid cylinder: ppw_x = 27 and ppw_z = 28, the 340 x 240 grid of the paper
+    assert resolve_gi_grid(cfg.problem) == (340, 240)
     trainer, _ = _tiny_run(tmp_path)
     assert (trainer.problem.nx_gi, trainer.problem.nz_gi) == (40, 32)
-    assert "_ppw2_" in trainer.run_name
+    assert "_ppw2x2_" in trainer.run_name
 
 
 def test_iteration_table_log(tmp_path, capsys):
@@ -173,3 +174,26 @@ def test_ppw_xz_per_direction():
     p = {k: cfg.problem[k] for k in ("domain", "v0", "frequency", "gi_damp")}
     p["ppw_x"], p["ppw_z"] = 27.0, 28.0                 # Fluid cylinder: the v1.0.0 340 x 240 grid
     assert resolve_gi_grid(p) == (340, 240)
+
+
+def test_ppw_xyz_per_direction_3d():
+    """A 3D problem takes one points-per-wavelength value per axis, ppw_x / ppw_y / ppw_z."""
+    from nap_wave.utils import resolve_gi_grid, ppw_axes
+    p = {
+        "domain": (-1.0, 1.0, -1.0, 1.0, -1.0, 1.0),
+        "v0": 1.5,
+        "frequency": 2.0,
+        "gi_damp": (20, 20, 20),
+        "ppw_x": 7.5,
+        "ppw_y": 7.5,
+        "ppw_z": 7.5,
+    }
+    assert ppw_axes(p) == (7.5, 7.5, 7.5)
+    assert resolve_gi_grid(p) == (60, 60, 60)      # the grid the 3D example used before
+    # one value per axis, and each axis is independent
+    p["ppw_y"] = 15.0
+    assert resolve_gi_grid(p) == (60, 80, 60)
+    # problem.ppw still sets every axis at once
+    q = {k: v for k, v in p.items() if not k.startswith("ppw_")}
+    q["ppw"] = 7.5
+    assert resolve_gi_grid(q) == (60, 60, 60)
