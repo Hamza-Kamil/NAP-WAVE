@@ -6,7 +6,7 @@ Quadrature of the Green integral: the truncated-kernel method (Vico, Greengard &
 Ferrando, J. Comput. Phys. 323 (2016) 191-203): g0 is truncated beyond the grid
 diameter, its Fourier transform is used in closed form, and the convolution is
 done by FFT on a padded grid. Spectrally accurate for smooth contrasts (the
-midpoint rule of v0.0.1, with its h^2 error, was removed).
+midpoint rule of v1.0.0, with its h^2 error, was removed).
 """
 
 import numpy as np, scipy.special as sp, jax.numpy as jnp

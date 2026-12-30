@@ -8,7 +8,7 @@ optimizer.trunk_optimizer, problem.ppw and arch.hidden_max
 - A short training run completes without NaN for every option (same tiny setup
   as test_smoke.py).
 - Setting the defaults explicitly gives exactly the same training as leaving
-  them out (the v0.0.1 behaviour).
+  them out (the v1.0.0 behaviour).
 """
 import shutil
 import sys
@@ -171,5 +171,5 @@ def test_ppw_xz_per_direction():
     from nap_wave.utils import resolve_gi_grid
     cfg = _load_example_config()
     p = {k: cfg.problem[k] for k in ("domain", "v0", "frequency", "gi_damp")}
-    p["ppw_x"], p["ppw_z"] = 27.0, 28.0                 # Fluid cylinder: the v0.0.1 340 x 240 grid
+    p["ppw_x"], p["ppw_z"] = 27.0, 28.0                 # Fluid cylinder: the v1.0.0 340 x 240 grid
     assert resolve_gi_grid(p) == (340, 240)

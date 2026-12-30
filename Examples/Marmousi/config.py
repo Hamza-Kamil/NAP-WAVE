@@ -39,7 +39,7 @@ def get_config():
     training.max_train_minutes = ""
     training.keep_chpts = 2  # keep checkpoint_0 (before the step) and checkpoint_1 (after)
 
-    # Training options (defaults reproduce v0.0.1):
+    # Training options (defaults reproduce v1.0.0):
     training.use_precond = True  # spectral-filter preconditioning of the GI loss: True, False
     training.precond_B = "auto"  # filter strength (used if use_precond): a number, or "auto"
 
