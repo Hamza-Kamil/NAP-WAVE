@@ -29,7 +29,6 @@ def get_config():
     # ============================================================
     config.arch = arch = ml_collections.ConfigDict()
     arch.num_basis_functions = 320  # basis size N of v1.0.0: width 128 at depth 5 (width = 2N / depth)
-    arch.hidden_max = None  # v1.0.0 architecture: the hidden neurons are the amplitudes, no head
 
     # ============================================================
     # Training

@@ -53,7 +53,6 @@ use the 2D loader with a 4-entry domain, the 3D loader with a 6-entry domain.
 |---|---|---|---|---|
 | `num_basis_functions` | int | yes | -- | `> 0`. Total basis size N (complex plane-wave basis functions). The width, `2N / depth` amplitude neurons per layer, is computed from it (N not a multiple of the depth is rounded up to the next multiple); `arch.width` is not set by hand, and a checkpoint's config carries the computed value. Run name gets `_nb<N>`. |
 | `depth` | int | computed | -- | Not set by hand: the final depth is the number of entries of `training.stage_iterations` (training grows from 1 layer, one layer per stage). An explicit value must equal that number. |
-| `hidden_max` | int / `None` | no | `None` | `> 0`. Cap on the hidden width (as in NAP-WAVE-Operator). `None` (or `>= width`): the hidden neurons are the amplitudes, `width // 2` complex basis functions per layer (v1.0.0). Otherwise every hidden layer has `hidden_max` neurons and a head per layer, `a = sin(P h + c)` in `R^width`, gives the same `width // 2` basis functions: the hidden-to-hidden weights shrink from `width^2` to `hidden_max^2`, so wide bases cost far fewer parameters. The examples use `8`: on the one-step test it beats no head and `H = 2, 4`. Biases of every layer and head are drawn uniformly in `(-pi, pi)`. Run name gets `_hmax<H>`. |
 | `k_min_clip` | number | no | `0.25` | `> 0`. Floor added to `softplus(raw_k)` so every wavenumber stays bounded away from 0. |
 
 Plane-wave wavenumbers are always trained -- there is no `trainable_k` option.

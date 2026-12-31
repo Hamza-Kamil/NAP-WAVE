@@ -1,6 +1,6 @@
 """
 Tests for the training options: training.use_precond / precond_B,
-optimizer.trunk_optimizer, problem.ppw and arch.hidden_max
+optimizer.trunk_optimizer and problem.ppw
 (the Green integral always uses the truncated-kernel quadrature).
 
 - The closed-form transforms of the truncated 2D and 3D Green's functions match
@@ -159,12 +159,23 @@ def test_iteration_table_log(tmp_path, capsys):
     assert "saved in" in text
 
 
-def test_hidden_max_heads(tmp_path):
-    """hidden_max < width: hidden layers of hidden_max neurons + one head per layer, same basis count."""
-    trainer, history = _tiny_run(tmp_path, **{"arch.hidden_max": 4})
+def test_hidden_max_was_removed():
+    """arch.hidden_max and arch.hidden are rejected: the hidden neurons are always the amplitudes."""
+    from nap_wave.utils import ConfigError, validate_config
+    for removed in ("hidden_max", "hidden"):
+        cfg = _load_example_config()
+        cfg.arch[removed] = 4
+        with pytest.raises(ConfigError, match=removed):
+            validate_config(cfg)
+
+
+def test_layer_has_no_head(tmp_path):
+    """Every hidden layer is a single dense of the full width, with no head beside it."""
+    trainer, history = _tiny_run(tmp_path)
     params = trainer.model_vars["params"]
-    assert params["dense_0"]["kernel"].shape[1] == 4 and params["head_0"]["kernel"].shape == (4, 8)
-    assert "_hmax4" in trainer.run_name
+    assert params["dense_0"]["kernel"].shape[1] == 8        # width, not a capped hidden size
+    assert not any(k.startswith("head_") for k in params)
+    assert "_hmax" not in trainer.run_name
     assert history["loss"][-1] == history["loss"][-1]
 
 

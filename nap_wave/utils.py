@@ -114,18 +114,6 @@ def flatten_param_count(params):
 # Naming
 # ============================================================
 
-def hidden_size(arch_cfg):
-    """Hidden size of the basis network, as in NAP-WAVE-Operator: None (the hidden neurons are the amplitudes,
-    width // 2 basis functions per layer) unless arch.hidden_max < width, in which case the hidden layers have
-    hidden_max neurons and a head per layer produces the width // 2 complex amplitudes."""
-    h_max = arch_cfg.get("hidden_max", None)
-    width = int(arch_cfg.get("width", 128))
-    width += width % 2
-    if h_max in (None, "") or int(h_max) >= width:
-        return None
-    return int(h_max)
-
-
 def _is_set(problem_cfg, key):
     return problem_cfg.get(key, None) not in (None, "")
 
@@ -226,8 +214,6 @@ def make_run_name(config):
 
     tag = f"f{frequency:g}_{grid_tag}_nb{n_basis}_depth{depth}_{stages_tag}"
 
-    if hidden_size(config["arch"]) is not None:
-        tag += f"_hmax{hidden_size(config['arch'])}"
     if bool(training_cfg.get("use_precond", False)):
         tag += "_precond"
     if str(config.get("optimizer", {}).get("trunk_optimizer", "adam")).lower() == "soap":
@@ -644,9 +630,12 @@ def validate_config(config):
     width = check_int(arch_cfg, "arch", "width", positive=True)
     depth = check_int(arch_cfg, "arch", "depth", default=5, positive=True)
     n_basis = check_int(arch_cfg, "arch", "num_basis_functions", required="width" not in arch_cfg, positive=True)
-    check_int(arch_cfg, "arch", "hidden_max", positive=True, allow_none=True)
-    if "hidden" in arch_cfg:
-        err("arch.hidden", "is not an option -- use arch.hidden_max (cap on the hidden width).")
+    for removed in ("hidden", "hidden_max"):
+        if removed in arch_cfg:
+            err(
+                f"arch.{removed}",
+                "is not an option: every hidden layer has width 2N / depth and its neurons are the amplitudes.",
+            )
 
     check_number(arch_cfg, "arch", "k_min_clip", positive=True)
 

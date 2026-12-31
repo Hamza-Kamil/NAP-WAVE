@@ -110,8 +110,6 @@ class PlaneWaveBasisNet(nn.Module):
     coord_dim: int = 2
     k_init: object = None
     k_min_clip: float = 0.25
-    hidden: int | None = None       # None: the hidden neurons are the amplitudes (width // 2 basis per layer);
-                                    # H: hidden state of size H and a head per layer, a = sin(P h + c) in R^width
 
     def coefficients(self, n_basis):
         coeff_real = self.param(
@@ -175,22 +173,12 @@ class PlaneWaveBasisNet(nn.Module):
 
         for layer_id in range(self.depth):
             h = nn.Dense(
-                self.width if self.hidden is None else self.hidden,
+                self.width,
                 kernel_init=kernel_init_fn,
                 bias_init=bias_init(),
                 name=f"dense_{layer_id}",
             )(h)
-            h = act(h)
-
-            if self.hidden is None:
-                a = h                                # the hidden neurons are the amplitude neurons
-            else:
-                a = act(nn.Dense(                    # head: amplitudes of this layer's basis from h
-                    self.width,
-                    kernel_init=kernel_init_fn,
-                    bias_init=bias_init(),
-                    name=f"head_{layer_id}",
-                )(h))
+            a = act(h)                               # the hidden neurons are the amplitude neurons
 
             amp = pair_to_complex(a)                 # complex amplitudes A_j
             n_layer_basis = amp.shape[1]             # = width // 2
@@ -272,5 +260,4 @@ def build_architecture(
         coord_dim=kwargs.get("coord_dim", input_dim),
         k_init=kwargs.get("k_init", None),
         k_min_clip=kwargs.get("k_min_clip", 0.25),
-        hidden=kwargs.get("hidden", None),
     )

@@ -32,7 +32,6 @@ sys.path.insert(0, str(ROOT))
 
 from nap_wave.problem_setup import build_gi_problem, build_gi_problem_3d, resolve_reference_data_path
 from nap_wave.archs import build_architecture
-from nap_wave.utils import hidden_size
 from nap_wave.lippmann_schwinger import compute_u0
 
 __all__ = [
@@ -251,7 +250,6 @@ def compute_predictions_2d(checkpoint_path, base_path=None) -> dict:
         k_init=make_k_init(arch_cfg, depth, problem),
         trainable_k=arch_cfg.get("trainable_k", False),
         k_min_clip=arch_cfg.get("k_min_clip", 0.25),
-        hidden=hidden_size(arch_cfg),
     )
 
     # ------------------------------------------------------------
@@ -726,7 +724,6 @@ def compute_predictions_3d(checkpoint_path, base_path=None, n: int = 121) -> dic
         coord_dim=problem.input_dim,
         k_init=getattr(problem, "k_init", None),
         trainable_k=arch_cfg.get("trainable_k", False), k_min_clip=arch_cfg.get("k_min_clip", 0.25),
-        hidden=hidden_size(arch_cfg),
     )
 
     extent = [float(v) for v in pc.domain]

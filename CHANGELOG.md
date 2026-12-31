@@ -57,7 +57,7 @@ default.
   `optimizer.soap_precond_every`.
 - **The examples ship the architecture and budget of v1.0.0**, so a v2.0.0 run differs from a v1.0.0 run by the
   quadrature alone. Every 2D example uses `N = 320` basis functions at depth 5, which is width 128, the 3D example
-  uses `N = 192` at depth 3, `arch.hidden_max` is `None`, the optimizer is Adam, the spectral filter is off, and the
+  uses `N = 192` at depth 3, the optimizer is Adam, the spectral filter is off, and the
   quadrature grid of each benchmark is the one its results were produced on. The new options stay available and are
   meant to be turned on one at a time, where a larger basis or a different optimizer would otherwise hide what the
   quadrature contributes.
@@ -76,9 +76,6 @@ default.
 - **FD reference on rectangular cells**: the 9-point stencil is a Laplacian only on square cells, hence on a
   rectangular GI grid the reference is now solved on a square grid of spacing `min(dx, dz)` and interpolated (cubic)
   onto the GI nodes. Square grids are unchanged.
-- **`arch.hidden_max`**, from NAP-WAVE-Operator: hidden layers of `hidden_max` neurons with a head per layer
-  producing the `width // 2` complex amplitudes, hence the basis stays as large with far fewer parameters (default
-  `None`: unchanged network). Run name gets `_hmax<H>`.
 - **Training log** in the NAP-WAVE-Operator style: one timestamped table per logged iteration (`Iter`, `Time` in
   ms per iteration, depth, loss, l2_error), and the run banner shows the frequency, points per wavelength, GI
   grid and the run folder.
@@ -100,7 +97,7 @@ default.
   `2N / depth` is computed, with the depth the number of entries of `training.stage_iterations`; an explicit
   `arch.width` that disagrees is an error. Run names carry `_nb<N>` instead of `_width<W>`.
 - **Examples**: one layer, one step (`stage_iterations = [1]`), `print_every = save_every = 1`, `keep_chpts = 2`
-  (checkpoints 0 and 1), a head of width `hidden_max = 8`, and `num_basis_functions` from 6 basis functions per background wavelength in each direction
+  (checkpoints 0 and 1), and `num_basis_functions` from 6 basis functions per background wavelength in each direction
   at the example's frequency (cylinder 3,500, Simple Marmousi 6,500, Marmousi 9,600, Overthrust 22,100, Otway 25,400,
   3D 4,100).
 

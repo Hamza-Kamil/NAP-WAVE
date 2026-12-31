@@ -36,7 +36,6 @@ from .utils import (
     section,
     kv_block,
     TableLogger,
-    hidden_size,
     validate_config,
 )
 
@@ -390,7 +389,6 @@ class Trainer:
             coord_dim=self.problem.input_dim,
             k_init=self._make_k_init_for_depth(depth),
             k_min_clip=arch_cfg.get("k_min_clip", 0.25),
-            hidden=hidden_size(arch_cfg),
             verbosity=self.verbosity,
         )
 
@@ -1273,9 +1271,7 @@ class Trainer:
             print(kv_block(rows + [
                 ("backend", f"{jax.default_backend()}  ·  {jax.devices()}"),
                 ("basis functions", f"{n_basis:,}"),
-                ("parameters", f"{self._param_count_final():,} at depth {self.adaptive_final_depth}"
-                               + (f" (hidden {hidden_size(self.config['arch'])} + heads)"
-                                  if hidden_size(self.config["arch"]) else "")),
+                ("parameters", f"{self._param_count_final():,} at depth {self.adaptive_final_depth}"),
                 ("optimizer", f"{trunk} [trunk]  ·  least squares [coeffs]"),
                 ("quadrature", "truncated kernel"),
                 ("spectral filter", f"B = {self.precond_B:.4g}" if self.precond else "off"),
