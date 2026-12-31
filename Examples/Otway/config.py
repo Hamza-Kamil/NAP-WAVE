@@ -13,8 +13,8 @@ def get_config():
     problem.v0 = 1650.0  # background velocity
     problem.source = (1220.4000244140625, 3.5999999046325684)  # (sx, sz)
     problem.domain = (0.0, 2438.0, 0.0, 1966.0)  # (x_min, x_max, z_min, z_max)
-    problem.ppw_x = 12.0  # GI grid: points per background wavelength (v0 / frequency) along x
-    problem.ppw_z = 12.0  # GI grid: points per background wavelength (v0 / frequency) along z
+    problem.ppw_x = 7.98
+    problem.ppw_z = 6.7
     problem.gi_damp = (20, 10)  # (z_damp, x_damp)
 
     problem.precision = "float64"
@@ -26,21 +26,21 @@ def get_config():
     # Architecture
     # ============================================================
     config.arch = arch = ml_collections.ConfigDict()
-    arch.num_basis_functions = 25400  # basis size N: 6 per wavelength in x and z at this frequency (width 2N / depth computed; depth = len(training.stage_iterations))
-    arch.hidden_max = 8  # hidden width H: x -> sin(2 -> H) -> head sin(H -> 2N) -> N complex amplitudes
+    arch.num_basis_functions = 320  # basis size N of v1.0.0: width 128 at depth 5 (width = 2N / depth)
+    arch.hidden_max = None  # v1.0.0 architecture: the hidden neurons are the amplitudes, no head
 
     # ============================================================
     # Training
     # ============================================================
     config.training = training = ml_collections.ConfigDict()
-    training.stage_iterations = [1]  # one layer, one step (depth = number of entries)
-    training.print_every = 1
-    training.save_every = 1
+    training.stage_iterations = [100, 1000, 2000, 3000, 193901]  # depth 5, 200,001 iterations in all (v1.0.0 budget)
+    training.print_every = 100
+    training.save_every = 1000
     training.max_train_minutes = ""
-    training.keep_chpts = 2  # keep checkpoint_0 (before the step) and checkpoint_1 (after)
+    training.keep_chpts = 3
 
     # Training options (defaults reproduce v1.0.0):
-    training.use_precond = True  # spectral-filter preconditioning of the GI loss: True, False
+    training.use_precond = False  # off: the quadrature is the only change from v1.0.0
     training.precond_B = "auto"  # filter strength (used if use_precond): a number, or "auto"
 
     # ============================================================
@@ -50,7 +50,7 @@ def get_config():
     optimizer.lr = 1e-3
     optimizer.decay_steps = 10000
     optimizer.decay_rate = 0.9
-    optimizer.trunk_optimizer = "soap"  # trunk optimizer: "adam", "soap"
+    optimizer.trunk_optimizer = "adam"  # v1.0.0 optimizer: "adam", "soap"
     optimizer.soap_precond_every = 10  # SOAP only: iterations between eigenbasis updates
 
     # ============================================================

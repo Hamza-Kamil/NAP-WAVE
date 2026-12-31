@@ -55,6 +55,12 @@ default.
   discrete solution in both cases. Every example's `config.py` lists the training options with their defaults:
   `training.use_precond`, `training.precond_B`, `optimizer.trunk_optimizer` (`"adam"`, `"soap"`) and
   `optimizer.soap_precond_every`.
+- **The examples ship the architecture and budget of v1.0.0**, so a v2.0.0 run differs from a v1.0.0 run by the
+  quadrature alone. Every 2D example uses `N = 320` basis functions at depth 5, which is width 128, the 3D example
+  uses `N = 192` at depth 3, `arch.hidden_max` is `None`, the optimizer is Adam, the spectral filter is off, and the
+  quadrature grid of each benchmark is the one its results were produced on. The new options stay available and are
+  meant to be turned on one at a time, where a larger basis or a different optimizer would otherwise hide what the
+  quadrature contributes.
 - **Points per wavelength on every axis.** `problem.ppw_x` / `ppw_z` in 2D, and `ppw_x` / `ppw_y` / `ppw_z` in 3D,
   set the Green-integral grid one direction at a time, while `problem.ppw` still sets every axis at once. The 3D example
   now takes its grid from the points per wavelength as the 2D ones do, where `gi_nx` / `gi_ny` / `gi_nz` stay accepted,
